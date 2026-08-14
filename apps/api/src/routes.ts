@@ -12,6 +12,7 @@ const emailSchema = z.string().trim().email().transform((value) => value.toLower
 const passwordSchema = z.string().min(8).max(72);
 const genericEmailMessage = 'If an account exists, an email has been sent.';
 const restaurantStatusSchema = z.enum(['OPEN', 'BUSY', 'CLOSED']);
+const restaurantDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
 const restaurantImageSchema = z
   .string()
   .max(1_500_000)
@@ -19,7 +20,11 @@ const restaurantImageSchema = z
 const businessHoursSchema = z.record(
   z.string(),
   z.object({ open: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), close: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), closed: z.boolean().optional() }),
-);
+).superRefine((hours, context) => {
+  for (const day of restaurantDays) {
+    if (!hours[day]) context.addIssue({ code: z.ZodIssueCode.custom, path: [day], message: `${day} hours are required` });
+  }
+});
 const restaurantProfileSchema = z.object({
   name: z.string().trim().min(2).max(120),
   description: z.string().trim().max(1_000).optional(),
@@ -85,12 +90,29 @@ const checkoutSchema = z.object({
     variationOptionIds: z.array(z.string().uuid()).max(30).default([]),
     addOnIds: z.array(z.string().uuid()).max(30).default([]),
   })).min(1).max(30),
+  couponCode: z.string().trim().toUpperCase().max(40).optional(),
+  addressId: z.string().uuid(),
+});
+const restaurantOrderActionSchema = z.object({
+  action: z.enum(['ACCEPT', 'REJECT', 'PREPARE', 'READY']),
+  note: z.string().trim().max(300).optional(),
 });
 type CheckoutLine = z.infer<typeof checkoutSchema>['items'][number];
 class OrderValidationError extends Error {}
 
 async function ownedRestaurantId(userId: string) {
   return (await pool.query<{ id: string }>('SELECT id FROM restaurants WHERE owner_user_id=$1', [userId])).rows[0]?.id;
+}
+
+async function isRider(userId: string) {
+  return Boolean((await pool.query("SELECT 1 FROM users WHERE id=$1 AND role='RIDER'", [userId])).rowCount);
+}
+
+async function addOrderStatusEvent(client: PoolClient, orderId: string, status: string, actorUserId: string, note?: string) {
+  await client.query(
+    'INSERT INTO order_status_events(order_id, status, actor_user_id, note) VALUES($1,$2,$3,$4)',
+    [orderId, status, actorUserId, note || null],
+  );
 }
 
 async function writeMenuItemConfiguration(client: PoolClient, menuItemId: string, body: MenuItemInput) {
@@ -188,7 +210,7 @@ router.post('/auth/register', async (req, res, next) => {
         password: passwordSchema,
         fullName: z.string().trim().min(2).max(100),
         phone: z.string().trim().max(30).optional(),
-        role: z.enum(['CUSTOMER', 'RESTAURANT']).default('CUSTOMER'),
+        role: z.enum(['CUSTOMER', 'RESTAURANT', 'RIDER']).default('CUSTOMER'),
       })
       .parse(req.body);
 
@@ -724,7 +746,8 @@ router.patch('/addresses/:id/default', auth, async (req, res, next) => {
 router.get('/restaurants', auth, async (req, res, next) => {
   try {
     const restaurants = await pool.query(
-      `SELECT r.id, r.name, r.cuisine, r.city, r.logo_url AS "logoUrl", r.banner_url AS "bannerUrl",
+      `SELECT r.id, r.name, r.description, r.cuisine, r.cuisine_categories AS "cuisineCategories", r.business_hours AS "businessHours", r.city,
+              r.logo_url AS "logoUrl", r.banner_url AS "bannerUrl",
               r.status, r.delivery_radius_km::float AS "deliveryRadiusKm", r.minimum_order_cents AS "minimumOrderCents",
               (f.user_id IS NOT NULL) AS "isFavorite"
        FROM restaurants r
@@ -742,7 +765,8 @@ router.get('/restaurants/:id/menu', auth, async (req, res, next) => {
   try {
     const restaurant = (
       await pool.query(
-        `SELECT id, name, description, cuisine, city, logo_url AS "logoUrl", banner_url AS "bannerUrl", status,
+        `SELECT id, name, description, cuisine, cuisine_categories AS "cuisineCategories", business_hours AS "businessHours", city,
+                logo_url AS "logoUrl", banner_url AS "bannerUrl", status,
                 delivery_radius_km::float AS "deliveryRadiusKm", minimum_order_cents AS "minimumOrderCents"
          FROM restaurants WHERE id=$1`,
         [req.params.id],
@@ -771,6 +795,25 @@ router.get('/restaurants/:id/menu', auth, async (req, res, next) => {
       addOnGroups: addOnGroupResult.rows.filter((group) => group.menuItemId === item.id).map((group) => ({ ...group, options: addOnResult.rows.filter((option) => option.addOnGroupId === group.id) })),
     }));
     return res.json({ restaurant, categories: categoryResult.rows.map((category) => ({ ...category, items: items.filter((item) => item.categoryId === category.id) })) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/coupons', auth, async (req, res, next) => {
+  try {
+    const restaurantId = z.string().uuid().optional().safeParse(req.query.restaurantId);
+    if (!restaurantId.success) return res.status(400).json({ error: 'Invalid restaurant id' });
+    const coupons = await pool.query(
+      `SELECT code, discount_type AS "discountType", value, min_order_cents AS "minOrderCents", description,
+              restaurant_id AS "restaurantId", ends_at AS "endsAt"
+       FROM coupons
+       WHERE is_active=true AND starts_at <= now() AND (ends_at IS NULL OR ends_at > now())
+         AND (restaurant_id IS NULL OR restaurant_id=$1)
+       ORDER BY restaurant_id NULLS LAST, code`,
+      [restaurantId.data || null],
+    );
+    return res.json({ coupons: coupons.rows });
   } catch (error) {
     next(error);
   }
@@ -822,15 +865,54 @@ router.delete('/favorites/:restaurantId', auth, async (req, res, next) => {
 router.get('/orders', auth, async (req, res, next) => {
   try {
     const orders = await pool.query(
-      `SELECT o.id, o.status, o.total_cents AS "totalCents", o.created_at AS "createdAt",
-              o.restaurant_id AS "restaurantId", r.name AS "restaurantName",
+      `SELECT o.id, o.status, o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
+              o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.delivery_address AS "deliveryAddress", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
+              o.restaurant_id AS "restaurantId", r.name AS "restaurantName", rider.full_name AS "riderName",
               EXISTS(SELECT 1 FROM reviews v WHERE v.order_id = o.id AND v.user_id = o.user_id) AS "reviewed"
        FROM orders o
        LEFT JOIN restaurants r ON r.id = o.restaurant_id
+       LEFT JOIN users rider ON rider.id = o.rider_user_id
        WHERE o.user_id=$1 ORDER BY o.created_at DESC`,
       [req.userId],
     );
     return res.json({ orders: orders.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/orders/:id', auth, async (req, res, next) => {
+  try {
+    const orderId = z.string().uuid().safeParse(req.params.id);
+    if (!orderId.success) return res.status(400).json({ error: 'Invalid order id' });
+    const order = (
+      await pool.query(
+        `SELECT o.id, o.status, o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
+                o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.delivery_address AS "deliveryAddress", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
+                o.restaurant_id AS "restaurantId", r.name AS "restaurantName", r.address AS "restaurantAddress",
+                rider.full_name AS "riderName"
+         FROM orders o
+         LEFT JOIN restaurants r ON r.id=o.restaurant_id
+         LEFT JOIN users rider ON rider.id=o.rider_user_id
+         WHERE o.id=$1 AND o.user_id=$2`,
+        [orderId.data, req.userId],
+      )
+    ).rows[0];
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    const [items, events] = await Promise.all([
+      pool.query(
+        `SELECT item_name AS "itemName", unit_price_cents AS "unitPriceCents", quantity, selections, line_total_cents AS "lineTotalCents"
+         FROM order_items WHERE order_id=$1 ORDER BY created_at`,
+        [order.id],
+      ),
+      pool.query(
+        `SELECT e.status, e.note, e.created_at AS "createdAt", u.full_name AS "actorName"
+         FROM order_status_events e LEFT JOIN users u ON u.id=e.actor_user_id
+         WHERE e.order_id=$1 ORDER BY e.created_at`,
+        [order.id],
+      ),
+    ]);
+    return res.json({ order, items: items.rows, events: events.rows });
   } catch (error) {
     next(error);
   }
@@ -843,6 +925,14 @@ router.post('/orders', auth, async (req, res, next) => {
       const calculatedLines: Array<{ menuItemId: string; itemName: string; unitPriceCents: number; quantity: number; selections: unknown[]; lineTotalCents: number }> = [];
       let restaurantId: string | undefined;
       let minimumOrderCents = 0;
+      const address = (
+        await client.query(
+          `SELECT label, recipient_name AS "recipientName", phone, line1, line2, city, state, postal_code AS "postalCode", country
+           FROM addresses WHERE id=$1 AND user_id=$2`,
+          [body.addressId, req.userId],
+        )
+      ).rows[0];
+      if (!address) throw new OrderValidationError('Choose one of your saved delivery addresses before checkout');
 
       for (const line of body.items) {
         const menuItem = (
@@ -893,15 +983,38 @@ router.post('/orders', auth, async (req, res, next) => {
         calculatedLines.push({ menuItemId: menuItem.id, itemName: menuItem.name, unitPriceCents, quantity: line.quantity, selections, lineTotalCents: unitPriceCents * line.quantity });
       }
 
-      const totalCents = calculatedLines.reduce((sum, line) => sum + line.lineTotalCents, 0);
+      const subtotalCents = calculatedLines.reduce((sum, line) => sum + line.lineTotalCents, 0);
       if (!restaurantId) throw new OrderValidationError('Add at least one menu item to your order');
-      if (totalCents < minimumOrderCents) throw new OrderValidationError(`Minimum order is RM ${(minimumOrderCents / 100).toFixed(2)}`);
+      if (subtotalCents < minimumOrderCents) throw new OrderValidationError(`Minimum order is RM ${(minimumOrderCents / 100).toFixed(2)}`);
+      let discountCents = 0;
+      let couponCode: string | null = null;
+      if (body.couponCode) {
+        const coupon = (
+          await client.query(
+            `SELECT code, restaurant_id, discount_type, value, min_order_cents, starts_at, ends_at, is_active
+             FROM coupons WHERE code=$1 FOR SHARE`,
+            [body.couponCode],
+          )
+        ).rows[0];
+        if (!coupon || !coupon.is_active || coupon.starts_at > new Date() || (coupon.ends_at && coupon.ends_at <= new Date())) {
+          throw new OrderValidationError('This coupon is not active');
+        }
+        if (coupon.restaurant_id && coupon.restaurant_id !== restaurantId) throw new OrderValidationError('This coupon cannot be used at this restaurant');
+        if (subtotalCents < Number(coupon.min_order_cents)) throw new OrderValidationError(`This coupon requires an order of at least RM ${(Number(coupon.min_order_cents) / 100).toFixed(2)}`);
+        discountCents = coupon.discount_type === 'PERCENTAGE'
+          ? Math.round(subtotalCents * (Number(coupon.value) / 100))
+          : Number(coupon.value);
+        discountCents = Math.min(subtotalCents, discountCents);
+        couponCode = coupon.code;
+      }
+      const totalCents = subtotalCents - discountCents;
       const created = (
         await client.query(
-          `INSERT INTO orders(user_id, restaurant_id, status, total_cents)
-           VALUES($1, $2, 'PENDING', $3)
-           RETURNING id, status, total_cents AS "totalCents", restaurant_id AS "restaurantId", created_at AS "createdAt"`,
-          [req.userId, restaurantId, totalCents],
+          `INSERT INTO orders(user_id, restaurant_id, status, subtotal_cents, discount_cents, coupon_code, delivery_address, total_cents)
+           VALUES($1, $2, 'PENDING', $3, $4, $5, $6, $7)
+           RETURNING id, status, subtotal_cents AS "subtotalCents", discount_cents AS "discountCents", coupon_code AS "couponCode",
+                     total_cents AS "totalCents", restaurant_id AS "restaurantId", created_at AS "createdAt", updated_at AS "updatedAt"`,
+          [req.userId, restaurantId, subtotalCents, discountCents, couponCode, JSON.stringify(address), totalCents],
         )
       ).rows[0];
       for (const line of calculatedLines) {
@@ -911,11 +1024,186 @@ router.post('/orders', auth, async (req, res, next) => {
           [created.id, line.menuItemId, line.itemName, line.unitPriceCents, line.quantity, JSON.stringify(line.selections), line.lineTotalCents],
         );
       }
+      await addOrderStatusEvent(client, created.id, 'PENDING', req.userId!);
       return created;
     });
     return res.status(201).json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(400).json({ error: error.message });
+    next(error);
+  }
+});
+
+router.get('/owner/orders', auth, async (req, res, next) => {
+  try {
+    const restaurantId = await ownedRestaurantId(req.userId!);
+    if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    const orders = await pool.query(
+      `SELECT o.id, o.status, o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
+              o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
+              customer.full_name AS "customerName", customer.phone AS "customerPhone",
+              COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity, 'lineTotalCents', oi.line_total_cents) ORDER BY oi.created_at)
+                        FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items
+       FROM orders o
+       JOIN users customer ON customer.id=o.user_id
+       WHERE o.restaurant_id=$1
+       ORDER BY CASE o.status WHEN 'PENDING' THEN 0 WHEN 'CONFIRMED' THEN 1 WHEN 'PREPARING' THEN 2 WHEN 'READY' THEN 3 ELSE 4 END, o.created_at DESC`,
+      [restaurantId],
+    );
+    return res.json({ orders: orders.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch('/owner/orders/:id', auth, async (req, res, next) => {
+  try {
+    const body = restaurantOrderActionSchema.parse(req.body);
+    const restaurantId = await ownedRestaurantId(req.userId!);
+    if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    const transition = {
+      ACCEPT: { from: 'PENDING', to: 'CONFIRMED' },
+      REJECT: { from: 'PENDING', to: 'CANCELLED' },
+      PREPARE: { from: 'CONFIRMED', to: 'PREPARING' },
+      READY: { from: 'PREPARING', to: 'READY' },
+    }[body.action];
+    const order = await tx(async (client) => {
+      const current = (
+        await client.query<{ id: string; status: string }>(
+          'SELECT id, status FROM orders WHERE id=$1 AND restaurant_id=$2 FOR UPDATE',
+          [req.params.id, restaurantId],
+        )
+      ).rows[0];
+      if (!current) return undefined;
+      if (current.status !== transition.from) throw new OrderValidationError(`This order cannot be marked ${transition.to.toLowerCase()} right now`);
+      const updated = (
+        await client.query(
+          `UPDATE orders SET status=$2, updated_at=now() WHERE id=$1
+           RETURNING id, status, updated_at AS "updatedAt"`,
+          [current.id, transition.to],
+        )
+      ).rows[0];
+      await addOrderStatusEvent(client, current.id, transition.to, req.userId!, body.note);
+      return updated;
+    });
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    return res.json({ order });
+  } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
+    next(error);
+  }
+});
+
+router.get('/rider/orders/available', auth, async (req, res, next) => {
+  try {
+    if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
+    const orders = await pool.query(
+      `SELECT o.id, o.total_cents AS "totalCents", o.delivery_address AS "deliveryAddress", o.created_at AS "createdAt", r.name AS "restaurantName", r.address AS "restaurantAddress",
+              customer.full_name AS "customerName", customer.phone AS "customerPhone",
+              COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity) ORDER BY oi.created_at)
+                        FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items
+       FROM orders o
+       JOIN restaurants r ON r.id=o.restaurant_id
+       JOIN users customer ON customer.id=o.user_id
+       WHERE o.status='READY' AND o.rider_user_id IS NULL
+       ORDER BY o.updated_at ASC`,
+    );
+    return res.json({ orders: orders.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/rider/orders/active', auth, async (req, res, next) => {
+  try {
+    if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
+    const orders = await pool.query(
+      `SELECT o.id, o.status, o.total_cents AS "totalCents", o.delivery_address AS "deliveryAddress", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
+              r.name AS "restaurantName", r.address AS "restaurantAddress", customer.full_name AS "customerName", customer.phone AS "customerPhone",
+              COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity) ORDER BY oi.created_at)
+                        FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items
+       FROM orders o
+       JOIN restaurants r ON r.id=o.restaurant_id
+       JOIN users customer ON customer.id=o.user_id
+       WHERE o.rider_user_id=$1 AND o.status='PICKED_UP'
+       ORDER BY o.updated_at ASC`,
+      [req.userId],
+    );
+    return res.json({ orders: orders.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
+  try {
+    if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
+    const order = await tx(async (client) => {
+      const active = await client.query("SELECT 1 FROM orders WHERE rider_user_id=$1 AND status='PICKED_UP' LIMIT 1 FOR UPDATE", [req.userId]);
+      if (active.rowCount) throw new OrderValidationError('Complete your current delivery before accepting another pickup');
+      const current = (
+        await client.query<{ id: string; status: string; rider_user_id: string | null }>(
+          'SELECT id, status, rider_user_id FROM orders WHERE id=$1 FOR UPDATE',
+          [req.params.id],
+        )
+      ).rows[0];
+      if (!current) return undefined;
+      if (current.status !== 'READY' || current.rider_user_id) throw new OrderValidationError('This order is no longer available for pickup');
+      const updated = (
+        await client.query(
+          `UPDATE orders SET rider_user_id=$2, status='PICKED_UP', updated_at=now() WHERE id=$1
+           RETURNING id, status, updated_at AS "updatedAt"`,
+          [current.id, req.userId],
+        )
+      ).rows[0];
+      await addOrderStatusEvent(client, current.id, 'PICKED_UP', req.userId!);
+      return updated;
+    });
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    return res.json({ order });
+  } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
+    next(error);
+  }
+});
+
+router.post('/rider/orders/:id/deliver', auth, async (req, res, next) => {
+  try {
+    if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
+    const order = await tx(async (client) => {
+      const current = (
+        await client.query<{ id: string; user_id: string; total_cents: number; status: string }>(
+          "SELECT id, user_id, total_cents, status FROM orders WHERE id=$1 AND rider_user_id=$2 FOR UPDATE",
+          [req.params.id, req.userId],
+        )
+      ).rows[0];
+      if (!current) return undefined;
+      if (current.status !== 'PICKED_UP') throw new OrderValidationError('Only picked-up orders can be delivered');
+      const updated = (
+        await client.query(
+          `UPDATE orders SET status='DELIVERED', updated_at=now() WHERE id=$1
+           RETURNING id, status, updated_at AS "updatedAt"`,
+          [current.id],
+        )
+      ).rows[0];
+      await addOrderStatusEvent(client, current.id, 'DELIVERED', req.userId!);
+      await client.query(
+        `WITH earned AS (
+           INSERT INTO loyalty_ledger(user_id, points, reason, order_id)
+           VALUES($1, $2, 'ORDER_DELIVERED', $3)
+           ON CONFLICT DO NOTHING
+           RETURNING user_id, points
+         )
+         UPDATE users u SET loyalty_points=u.loyalty_points + earned.points, updated_at=now()
+         FROM earned WHERE u.id=earned.user_id`,
+        [current.user_id, Math.floor(Number(current.total_cents) / 100), current.id],
+      );
+      return updated;
+    });
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    return res.json({ order });
+  } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
     next(error);
   }
 });

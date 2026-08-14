@@ -103,6 +103,11 @@ function App() {
       localStorage.removeItem('accessToken');
       setUser(null);
     }} />
+  ) : user.role === 'RIDER' ? (
+    <RiderDashboard user={user} onSignOut={() => {
+      localStorage.removeItem('accessToken');
+      setUser(null);
+    }} />
   ) : (
     <CustomerDashboard
       user={user}
@@ -128,7 +133,7 @@ function Auth({
 }) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [form, setForm] = useState({ email: '', password: '', fullName: '' });
-  const [accountRole, setAccountRole] = useState<'CUSTOMER' | 'RESTAURANT'>('CUSTOMER');
+  const [accountRole, setAccountRole] = useState<'CUSTOMER' | 'RESTAURANT' | 'RIDER'>('CUSTOMER');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [registeredEmail, setRegisteredEmail] = useState('');
@@ -203,15 +208,15 @@ function Auth({
               value={form.fullName}
               onChange={(event) => setForm({ ...form, fullName: event.target.value })}
             />
-            <div className="mb-5 grid grid-cols-2 gap-2 rounded-xl bg-cream p-1">
-              {(['CUSTOMER', 'RESTAURANT'] as const).map((role) => (
+            <div className="mb-5 grid grid-cols-3 gap-2 rounded-xl bg-cream p-1">
+              {(['CUSTOMER', 'RESTAURANT', 'RIDER'] as const).map((role) => (
                 <button
                   key={role}
                   type="button"
                   onClick={() => setAccountRole(role)}
                   className={`rounded-lg px-3 py-2 text-sm font-bold transition ${accountRole === role ? 'bg-white text-brand shadow-sm' : 'text-slate-500'}`}
                 >
-                  {role === 'CUSTOMER' ? 'Customer' : 'Restaurant owner'}
+                  {role === 'CUSTOMER' ? 'Customer' : role === 'RESTAURANT' ? 'Restaurant owner' : 'Rider'}
                 </button>
               ))}
             </div>
@@ -618,7 +623,7 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
   function readImage(event: ChangeEvent<HTMLInputElement>, field: 'logoUrl' | 'bannerUrl') {
     const file = event.target.files?.[0];
     if (!file) return;
-    if (!file.type.startsWith('image/') || file.size > 900_000) {
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 900_000) {
       setError('Please choose an image under 900 KB (JPG, PNG, or WebP).');
       return;
     }
@@ -680,6 +685,7 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
                   {form.bannerUrl ? 'Change banner' : 'Upload banner'}
                   <input className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => readImage(event, 'bannerUrl')} />
                 </label>
+                {form.bannerUrl && <button type="button" className="absolute right-4 top-14 rounded-xl bg-ink/80 px-3 py-2 text-xs font-bold text-white hover:bg-ink" onClick={() => setForm({ ...form, bannerUrl: null })}>Remove banner</button>}
               </div>
               <div className="relative px-5 pb-6 pt-14 sm:px-7">
                 <div className="absolute -top-12 left-5 grid h-24 w-24 place-items-center overflow-hidden rounded-2xl border-4 border-white bg-sage text-3xl font-black text-brand shadow-sm sm:left-7">
@@ -689,6 +695,7 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
                   Upload logo
                   <input className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => readImage(event, 'logoUrl')} />
                 </label>
+                {form.logoUrl && <button type="button" className="absolute left-32 top-4 text-sm font-bold text-slate-500 hover:text-ink sm:left-36" onClick={() => setForm({ ...form, logoUrl: null })}>Remove logo</button>}
                 <SectionTitle eyebrow="Public profile" title="Tell customers about your restaurant" />
                 <div className="mt-5 grid gap-4 sm:grid-cols-2">
                   <Input label="Restaurant name" value={form.name} required onChange={(value) => setForm({ ...form, name: value })} />
@@ -909,7 +916,7 @@ function MenuItemEditor({ item, categoryId, categories, onClose, onSaved }: { it
   function updateGroups(key: 'variations' | 'addOnGroups', groups: MenuChoiceGroup[]) { setForm((current) => ({ ...current, [key]: groups })); }
   function readImage(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]; if (!file) return;
-    if (!file.type.startsWith('image/') || file.size > 900_000) { setError('Use a JPG, PNG, or WebP image under 900 KB.'); return; }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 900_000) { setError('Use a JPG, PNG, or WebP image under 900 KB.'); return; }
     const reader = new FileReader(); reader.onload = () => setForm((current) => ({ ...current, imageUrl: String(reader.result) })); reader.readAsDataURL(file);
   }
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -925,8 +932,8 @@ function MenuItemEditor({ item, categoryId, categories, onClose, onSaved }: { it
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to save menu item.'); } finally { setSaving(false); }
   }
   return <Modal title={item ? 'Edit menu item' : 'Add menu item'} onClose={onClose} wide>
-    <form onSubmit={save} className="space-y-7"><div className="grid gap-5 md:grid-cols-[150px_1fr]"><div className="relative grid h-36 place-items-center overflow-hidden rounded-2xl bg-sage text-4xl font-black text-brand">{form.imageUrl ? <img src={form.imageUrl} alt="Item preview" className="h-full w-full object-cover" /> : form.name.slice(0, 1).toUpperCase() || 'M'}<label className="absolute inset-x-2 bottom-2 cursor-pointer rounded-lg bg-white/95 px-2 py-1.5 text-center text-xs font-bold text-ink shadow-sm">Upload image<input className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" onChange={readImage} /></label></div><div className="grid gap-4 sm:grid-cols-2"><label className="block text-sm font-bold text-slate-700">Item name<input className="field mt-1 !mb-0" required value={form.name} placeholder="e.g. Charcoal chicken bowl" onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Menu category<select className="field mt-1 !mb-0 bg-white" value={form.categoryId} onChange={(event) => setForm({ ...form, categoryId: event.target.value })}>{categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label><label className="block text-sm font-bold text-slate-700 sm:col-span-2">Description <span className="font-normal text-slate-400">(optional)</span><textarea className="field mt-1 min-h-20 !mb-0" maxLength={1000} value={form.description} placeholder="Describe the dish, ingredients, and serving size." onChange={(event) => setForm({ ...form, description: event.target.value })} /></label></div></div>
-      <section className="rounded-2xl bg-cream p-5"><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Pricing & availability</p><div className="mt-4 grid gap-4 sm:grid-cols-3"><MoneyInput label="Base price" cents={form.basePriceCents} onChange={(basePriceCents) => setForm({ ...form, basePriceCents })} /><label className="block text-sm font-bold text-slate-700">Preparation time<div className="relative mt-1"><input className="field !mb-0 pr-12" type="number" min="1" max="240" value={form.preparationTimeMinutes} onChange={(event) => setForm({ ...form, preparationTimeMinutes: Number(event.target.value) })} /><span className="absolute right-4 top-3 text-sm text-slate-500">min</span></div></label><label className="flex items-center gap-2 self-end pb-3 text-sm font-bold text-slate-700"><input type="checkbox" checked={form.isAvailable} onChange={(event) => setForm({ ...form, isAvailable: event.target.checked })} /> Available to order</label></div></section>
+    <form onSubmit={save} className="space-y-7"><div className="grid gap-5 md:grid-cols-[150px_1fr]"><div className="relative grid h-36 place-items-center overflow-hidden rounded-2xl bg-sage text-4xl font-black text-brand">{form.imageUrl ? <img src={form.imageUrl} alt="Item preview" className="h-full w-full object-cover" /> : form.name.slice(0, 1).toUpperCase() || 'M'}{form.imageUrl && <button type="button" className="absolute right-2 top-2 rounded-lg bg-ink/80 px-2 py-1 text-[11px] font-bold text-white hover:bg-ink" onClick={() => setForm({ ...form, imageUrl: null })}>Remove</button>}<label className="absolute inset-x-2 bottom-2 cursor-pointer rounded-lg bg-white/95 px-2 py-1.5 text-center text-xs font-bold text-ink shadow-sm">{form.imageUrl ? 'Change image' : 'Upload image'}<input className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" onChange={readImage} /></label></div><div className="grid gap-4 sm:grid-cols-2"><label className="block text-sm font-bold text-slate-700">Item name<input className="field mt-1 !mb-0" required value={form.name} placeholder="e.g. Charcoal chicken bowl" onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Menu category<select className="field mt-1 !mb-0 bg-white" value={form.categoryId} onChange={(event) => setForm({ ...form, categoryId: event.target.value })}>{categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label><label className="block text-sm font-bold text-slate-700 sm:col-span-2">Description <span className="font-normal text-slate-400">(optional)</span><textarea className="field mt-1 min-h-20 !mb-0" maxLength={1000} value={form.description} placeholder="Describe the dish, ingredients, and serving size." onChange={(event) => setForm({ ...form, description: event.target.value })} /></label></div></div>
+      <section className="rounded-2xl bg-cream p-5"><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Pricing & availability</p><div className="mt-4 grid gap-4 sm:grid-cols-4"><MoneyInput label="Base price" cents={form.basePriceCents} onChange={(basePriceCents) => setForm({ ...form, basePriceCents })} /><label className="block text-sm font-bold text-slate-700">Preparation time<div className="relative mt-1"><input className="field !mb-0 pr-12" type="number" min="1" max="240" value={form.preparationTimeMinutes} onChange={(event) => setForm({ ...form, preparationTimeMinutes: Number(event.target.value) })} /><span className="absolute right-4 top-3 text-sm text-slate-500">min</span></div></label><label className="block text-sm font-bold text-slate-700">Display order<input className="field mt-1 !mb-0" type="number" min="0" value={form.displayOrder} onChange={(event) => setForm({ ...form, displayOrder: Number(event.target.value) })} /></label><label className="flex items-center gap-2 self-end pb-3 text-sm font-bold text-slate-700"><input type="checkbox" checked={form.isAvailable} onChange={(event) => setForm({ ...form, isAvailable: event.target.checked })} /> Available to order</label></div></section>
       <ChoiceGroupEditor title="Variations" description="Let customers choose sizes, spice levels, or other required configurations." groups={form.variations} onChange={(groups) => updateGroups('variations', groups)} />
       <ChoiceGroupEditor title="Add-ons" description="Offer optional extras such as drinks, toppings, or sides." groups={form.addOnGroups} onChange={(groups) => updateGroups('addOnGroups', groups)} />
       <DiscountEditor discount={form.discount} basePriceCents={form.basePriceCents} onChange={(discount) => setForm({ ...form, discount })} />
