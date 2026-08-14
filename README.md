@@ -1,6 +1,6 @@
-# Mahbub Food Delivery — Customer & Restaurant Management
+# Mahbub Food Delivery — Customer, Restaurant & Rider
 
-Customer and restaurant-owner foundation for a multi-vendor food-delivery platform, built as a TypeScript monorepo with an Express API and a React web client.
+Customer, restaurant-owner, and rider foundation for a multi-vendor food-delivery platform, built as a TypeScript monorepo with an Express API and a React web client.
 
 ## Tech stack
 
@@ -17,9 +17,9 @@ Customer and restaurant-owner foundation for a multi-vendor food-delivery platfo
 - One-time email verification (including resend) and forgot/reset-password flows
 - Multiple delivery addresses with a single default address
 - Restaurant favorites / wishlist
-- Restaurant browser with menu-first ordering, guided option selection, and a calculated cart
-- Server-authoritative checkout: clients submit menu item and option IDs only; prices, discounts, selection rules, and minimum orders are recalculated on the API
-- Order history with line items
+- Restaurant browser with cuisine tags, business hours, menu-first ordering, guided option selection, and a calculated cart
+- Server-authoritative checkout: clients submit menu item IDs, a delivery address, and an optional coupon; prices, item discounts, coupon discounts, selection rules, and minimum orders are recalculated on the API
+- Order history with line items, coupon savings, delivery address, rider name, and a status timeline
 - Payment-method references only — provider token, brand, and last four digits; never raw card data
 - Reviews restricted to delivered orders
 - Loyalty balance and ledger (1 point per RM 1 on delivered orders)
@@ -27,16 +27,24 @@ Customer and restaurant-owner foundation for a multi-vendor food-delivery platfo
 
 ### Restaurant owner
 
-- Role-based registration (`Customer` or `Restaurant owner`) and a protected restaurant workspace
-- Restaurant profile management: logo and banner, address, phone, description, and cuisine categories
-- Weekly business hours, delivery radius, minimum order, and Open / Busy / Closed controls
-- Menu catalogue with categories, item pricing, image uploads, availability, and preparation times
+- Role-based registration (`Customer`, `Restaurant owner`, or `Rider`) and a protected restaurant workspace
+- Restaurant profile management: logo and banner (JPG, PNG, or WebP), address, phone, description, and cuisine categories
+- Weekly business hours for every day, delivery radius, minimum order, and Open / Busy / Closed controls
+- Menu catalogue with categories, item pricing, image uploads, display order, availability, and preparation times
 - Configurable variation and add-on groups with choices, availability, selection limits, and price adjustments
 - Item-level percentage or fixed-amount discounts with start/end scheduling
+- Kitchen order queue: accept or reject pending orders, then mark them preparing and ready for pickup
+
+### Rider
+
+- Dedicated rider registration and a protected rider workspace
+- Available-order list for meals marked ready by the restaurant
+- Pickup assigns the rider to the order and moves it to `PICKED_UP` (one active delivery at a time)
+- Confirm delivery to mark the order `DELIVERED` and credit customer loyalty points
 
 ### Platform
 
-- Seeded sample restaurants and menus for local demos
+- Seeded sample restaurants, expanded menus (mains, drinks, desserts), business hours, cuisine tags, and demo coupons (`WELCOME10`, `DELIVERY5`, `MAHBUB10`)
 - PostgreSQL schema, Docker Compose stack, Mailpit for development email, and Docker images for API and web
 
 ## Project structure
@@ -53,7 +61,7 @@ Customer and restaurant-owner foundation for a multi-vendor food-delivery platfo
 │   │       └── server.ts   # App entrypoint
 │   └── web/                # React + Vite + Tailwind client
 │       └── src/
-│           ├── main.tsx    # Auth, customer shell, restaurant workspace
+│           ├── main.tsx    # Auth, customer shell, restaurant workspace, rider workspace
 │           ├── account.tsx # Customer account panels (addresses, orders, …)
 │           └── api.ts      # Fetch helper with bearer token
 ├── docker-compose.yml
@@ -164,9 +172,10 @@ Defined in `apps/api/src/db/schema.sql`:
 | Customer | `addresses`, `favorites`, `payment_methods`, `reviews`, `loyalty_ledger` |
 | Restaurant | `restaurants` |
 | Menu | `menu_categories`, `menu_items`, `menu_item_variations`, `menu_item_variation_options`, `menu_item_add_on_groups`, `menu_item_add_ons`, `menu_item_discounts` |
-| Orders | `orders`, `order_items` |
+| Promotions | `coupons` |
+| Orders | `orders`, `order_items`, `order_status_events` |
 
-Migrations are idempotent (`IF NOT EXISTS` / `ON CONFLICT`) and also seed sample restaurants, categories, items, variations, add-ons, and one active discount for demos.
+Migrations are idempotent (`IF NOT EXISTS` / `ON CONFLICT`) and also seed sample restaurants, categories, items, variations, add-ons, coupons, and one active discount for demos. Orders store subtotal, coupon discount, delivery address snapshot, and optional rider assignment.
 
 ## API surface
 
@@ -184,7 +193,7 @@ POST /api/auth/refresh
 
 Email links use `/verify-email?token=…` and `/reset-password?token=…`. The web app serves those client-side routes (including from the production Nginx image) so links opened from email work.
 
-Register with the **Restaurant owner** option to create a `RESTAURANT` role account; otherwise accounts default to `CUSTOMER`.
+Register as **Customer**, **Restaurant owner**, or **Rider**. Accounts default to `CUSTOMER` when no role is sent.
 
 ### Customer (bearer access token)
 
@@ -198,7 +207,9 @@ GET    /api/favorites
 POST   /api/favorites/:restaurantId
 DELETE /api/favorites/:restaurantId
 GET    /api/orders
+GET    /api/orders/:id
 POST   /api/orders
+GET    /api/coupons?restaurantId=
 GET    /api/payment-methods
 POST   /api/payment-methods
 DELETE /api/payment-methods/:id
@@ -213,10 +224,11 @@ GET    /api/loyalty
 ```
 GET  /api/restaurants
 GET  /api/restaurants/:id/menu
+GET  /api/coupons?restaurantId=
 POST /api/orders
 ```
 
-`POST /api/orders` accepts only menu item IDs, quantities, and selected variation/add-on IDs. It does **not** accept a customer-supplied total or unit price.
+`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, and an optional `couponCode`. It does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide or restaurant-specific.
 
 ### Restaurant owner (bearer access token, `RESTAURANT` role)
 
@@ -224,6 +236,8 @@ POST /api/orders
 GET    /api/owner/restaurant
 POST   /api/owner/restaurant
 PUT    /api/owner/restaurant
+GET    /api/owner/orders
+PATCH  /api/owner/orders/:id
 GET    /api/owner/menu
 POST   /api/owner/menu/categories
 PUT    /api/owner/menu/categories/:id
@@ -233,7 +247,18 @@ PUT    /api/owner/menu/items/:id
 DELETE /api/owner/menu/items/:id
 ```
 
-The first `POST /api/owner/restaurant` creates the owner’s restaurant; later saves use `PUT`. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are validated and stored as compact data URLs in this starter; for production on AWS, replace with presigned S3 / CloudFront uploads.
+The first `POST /api/owner/restaurant` creates the owner’s restaurant; later saves use `PUT`. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, or `READY`. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are validated and stored as compact data URLs in this starter; for production on AWS, replace with presigned S3 / CloudFront uploads.
+
+### Rider (bearer access token, `RIDER` role)
+
+```
+GET  /api/rider/orders/available
+GET  /api/rider/orders/active
+POST /api/rider/orders/:id/pickup
+POST /api/rider/orders/:id/deliver
+```
+
+Pickup is limited to `READY` orders with no rider yet. Delivery credits loyalty (1 point per RM 1) once, using a unique ledger index per delivered order.
 
 ## Available scripts
 
