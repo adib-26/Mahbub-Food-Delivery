@@ -1,5 +1,17 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { Component, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from './api';
+import {
+  addMapPin,
+  clearMapPin,
+  GOOGLE_MAPS_AUTH_FAILURE_EVENT,
+  googleMapsApiKey,
+  googleMapsMapId,
+  loadGoogleMaps,
+  type GoogleMapsApi,
+  type GooglePlace,
+  type MapPin,
+  type MapsLatLngLiteral,
+} from './googleMaps';
 
 type Address = {
   id: string;
@@ -13,6 +25,8 @@ type Address = {
   postal_code: string;
   country: string;
   is_default: boolean;
+  latitude: number | null;
+  longitude: number | null;
 };
 
 type Restaurant = {
@@ -127,19 +141,420 @@ const emptyAddressForm = {
   city: '',
   state: '',
   postalCode: '',
+  country: 'Malaysia',
   isDefault: false,
 };
+
+const defaultMapCenter: MapsLatLngLiteral = { lat: 3.139, lng: 101.6869 };
+
+function placeComponent(place: GooglePlace, type: string) {
+  return place.address_components?.find((component) => component.types.includes(type))?.long_name || '';
+}
+
+function addressSearchText(address: Address) {
+  return [address.line1, address.line2, address.postal_code, address.city, address.state, address.country]
+    .filter(Boolean)
+    .join(', ');
+}
+
+function storedAddressLocation(address: Address): MapsLatLngLiteral | null {
+  if (typeof address.latitude !== 'number' || typeof address.longitude !== 'number') return null;
+  return { lat: address.latitude, lng: address.longitude };
+}
+
+function GoogleAddressField({
+  value,
+  onChange,
+  onPlaceSelected,
+  autoFocus = false,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  onPlaceSelected: (place: GooglePlace) => void;
+  autoFocus?: boolean;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const placeSelectedRef = useRef(onPlaceSelected);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'searching' | 'not-found' | 'service-error' | 'unavailable'>('loading');
+
+  useEffect(() => {
+    placeSelectedRef.current = onPlaceSelected;
+  }, [onPlaceSelected]);
+
+  useEffect(() => {
+    let active = true;
+    let listener: { remove: () => void } | undefined;
+
+    loadGoogleMaps()
+      .then((googleMaps) => {
+        if (!active || !inputRef.current) return;
+        const autocomplete = new googleMaps.maps.places.Autocomplete(inputRef.current, {
+          fields: ['address_components', 'formatted_address', 'geometry'],
+          types: ['address'],
+          componentRestrictions: { country: 'my' },
+        });
+        listener = googleMaps.maps.event.addListener(autocomplete, 'place_changed', () => {
+          placeSelectedRef.current(autocomplete.getPlace());
+        });
+        setStatus('ready');
+      })
+      .catch(() => {
+        if (active) setStatus('unavailable');
+      });
+
+    return () => {
+      active = false;
+      listener?.remove();
+    };
+  }, []);
+
+  function searchTypedAddress() {
+    const query = value.trim();
+    if (!query) return;
+    setStatus('searching');
+    loadGoogleMaps()
+      .then((googleMaps) => {
+        const geocoder = new googleMaps.maps.Geocoder();
+        geocoder.geocode({
+          address: query,
+          region: 'MY',
+          componentRestrictions: { country: 'MY' },
+        }, (results, geocodeStatus) => {
+          if (geocodeStatus === 'OK' && results[0]) {
+            placeSelectedRef.current(results[0]);
+            setStatus('ready');
+          } else if (geocodeStatus === 'ZERO_RESULTS') {
+            setStatus('not-found');
+          } else {
+            setStatus('service-error');
+          }
+        });
+      })
+      .catch(() => setStatus('unavailable'));
+  }
+
+  return (
+    <div>
+      <label className="block text-sm font-bold text-slate-700">
+        <span className="mb-1.5 block">Search delivery address</span>
+        <input
+          ref={inputRef}
+          className="field"
+          placeholder="Search Google Maps"
+          required
+          minLength={3}
+          autoFocus={autoFocus}
+          autoComplete="street-address"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            searchTypedAddress();
+          }}
+        />
+      </label>
+      <p className="-mt-1 mb-4 text-xs text-slate-500">
+        {status === 'ready'
+          ? 'Choose a result, or press Enter to find and center it on the map.'
+          : status === 'loading'
+            ? 'Loading address search…'
+            : status === 'searching'
+              ? 'Finding your address on the map…'
+              : status === 'not-found'
+                ? 'We could not find that address. Try a more specific search or tap the map.'
+                : status === 'service-error'
+                  ? 'Google address search is not authorized. Enable Geocoding API for this key in Google Cloud.'
+                  : 'Map search is unavailable, so you can enter the address manually.'}
+      </p>
+    </div>
+  );
+}
+
+function DeliveryMapFallback({
+  onAddAddress,
+  isConfigured,
+  embedded = false,
+  detail = '',
+}: {
+  onAddAddress: () => void;
+  isConfigured: boolean;
+  embedded?: boolean;
+  detail?: string;
+}) {
+  return (
+    <section className={`flex min-h-[31rem] flex-col overflow-hidden bg-cream ${embedded ? 'border-b border-sage xl:border-b-0 xl:border-r' : 'rounded-3xl border border-sage shadow-sm'}`}>
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+        <div>
+          <p className="font-black text-ink">Delivery map</p>
+          <p className="text-xs text-slate-500">Your saved locations are still available below.</p>
+        </div>
+        <span className="rounded-full bg-white px-3 py-1 text-xs font-bold uppercase tracking-wider text-brand">Addresses</span>
+      </div>
+      <div className="grid flex-1 place-items-center bg-slate-100 px-5 py-8 text-center">
+        <div>
+          <p className="font-bold text-slate-700">Map temporarily unavailable</p>
+          <p className="mx-auto mt-1 max-w-sm text-xs text-slate-500">
+            {detail || (isConfigured
+              ? 'You can keep managing delivery locations while the map reconnects.'
+              : 'Add VITE_GOOGLE_MAPS_API_KEY to enable the Google Maps delivery view.')}
+          </p>
+          <button type="button" className="mt-4 text-sm font-bold text-brand hover:underline" onClick={onAddAddress}>
+            Add a delivery address manually
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+class DeliveryMapBoundary extends Component<{
+  children: ReactNode;
+  onAddAddress: () => void;
+  embedded?: boolean;
+}, { hasError: boolean }> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    return this.state.hasError
+      ? <DeliveryMapFallback onAddAddress={this.props.onAddAddress} isConfigured={Boolean(googleMapsApiKey())} embedded={this.props.embedded} />
+      : this.props.children;
+  }
+}
+
+function AddressMap({
+  addresses,
+  selectedLocation,
+  focusedAddressId,
+  onAddAddress,
+  onMapAddressSelected,
+}: {
+  addresses: Address[];
+  selectedLocation: MapsLatLngLiteral | null;
+  focusedAddressId: string | null;
+  onAddAddress: () => void;
+  onMapAddressSelected: (place: GooglePlace | undefined, location: MapsLatLngLiteral) => void;
+}) {
+  const mapElementRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<InstanceType<GoogleMapsApi['maps']['Map']> | null>(null);
+  const markersRef = useRef<MapPin[]>([]);
+  const mapClickListenerRef = useRef<{ remove: () => void } | null>(null);
+  const addressSelectedRef = useRef(onMapAddressSelected);
+  const [googleMaps, setGoogleMaps] = useState<GoogleMapsApi | null>(null);
+  const [mapError, setMapError] = useState('');
+
+  useEffect(() => {
+    addressSelectedRef.current = onMapAddressSelected;
+  }, [onMapAddressSelected]);
+
+  useEffect(() => {
+    const handleAuthenticationFailure = () => {
+      setMapError('Google Maps rejected this browser key. Enable Maps JavaScript API, billing, and this website URL in Google Cloud.');
+    };
+    window.addEventListener(GOOGLE_MAPS_AUTH_FAILURE_EVENT, handleAuthenticationFailure);
+    return () => window.removeEventListener(GOOGLE_MAPS_AUTH_FAILURE_EVENT, handleAuthenticationFailure);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    loadGoogleMaps()
+      .then((loadedMaps) => {
+        if (active) setGoogleMaps(loadedMaps);
+      })
+      .catch((error: unknown) => {
+        if (active) setMapError(errorMessage(error));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!googleMaps || !mapElementRef.current || mapRef.current || mapError) return;
+    try {
+      mapRef.current = new googleMaps.maps.Map(mapElementRef.current, {
+        center: defaultMapCenter,
+        zoom: 12,
+        mapId: googleMapsMapId(),
+        mapTypeId: 'hybrid',
+        mapTypeControl: false,
+        streetViewControl: false,
+        fullscreenControl: true,
+      });
+    } catch (error) {
+      setMapError(errorMessage(error));
+    }
+  }, [googleMaps, mapError]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!googleMaps || !map || mapError || mapClickListenerRef.current) return;
+    let active = true;
+
+    try {
+      mapClickListenerRef.current = map.addListener('click', (event) => {
+        const latLng = event.latLng;
+        if (!latLng) return;
+        const location = { lat: latLng.lat(), lng: latLng.lng() };
+        try {
+          const geocoder = new googleMaps.maps.Geocoder();
+          geocoder.geocode({ location }, (results, status) => {
+            if (active) addressSelectedRef.current(status === 'OK' ? results[0] : undefined, location);
+          });
+        } catch {
+          if (active) addressSelectedRef.current(undefined, location);
+        }
+      });
+    } catch (error) {
+      setMapError(errorMessage(error));
+    }
+
+    return () => {
+      active = false;
+      mapClickListenerRef.current?.remove();
+      mapClickListenerRef.current = null;
+    };
+  }, [googleMaps, mapError]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!googleMaps || !map || mapError) return;
+    let active = true;
+    markersRef.current.forEach((marker) => {
+      try {
+        clearMapPin(marker);
+      } catch {
+        // A failed marker cleanup must never take down the address workspace.
+      }
+    });
+    markersRef.current = [];
+
+    if (selectedLocation) {
+      markersRef.current.push(addMapPin(googleMaps, map, selectedLocation, 'Selected delivery address'));
+      map.setCenter(selectedLocation);
+      map.setZoom(16);
+    }
+
+    let geocoder: InstanceType<GoogleMapsApi['maps']['Geocoder']>;
+    try {
+      geocoder = new googleMaps.maps.Geocoder();
+    } catch (error) {
+      setMapError(errorMessage(error));
+      return undefined;
+    }
+    const geocode = (address: Address) => {
+      const storedLocation = storedAddressLocation(address);
+      if (storedLocation) return Promise.resolve(storedLocation);
+      return new Promise<MapsLatLngLiteral | null>((resolve) => {
+        geocoder.geocode({
+          address: addressSearchText(address),
+          region: 'MY',
+          componentRestrictions: { country: 'MY' },
+        }, (results, status) => {
+          if (status !== 'OK' || !results[0]?.geometry.location) {
+            resolve(null);
+            return;
+          }
+          const location = results[0].geometry.location;
+          resolve({ lat: location.lat(), lng: location.lng() });
+        });
+      });
+    };
+
+    Promise.all(addresses.map((address) => geocode(address)))
+      .then((locations) => {
+        if (!active) return;
+        locations.forEach((location, index) => {
+          if (!location) return;
+          markersRef.current.push(addMapPin(googleMaps, map, location, addresses[index].label));
+        });
+        const focusedAddressIndex = addresses.findIndex((address) => address.id === focusedAddressId);
+        const focusedLocation = focusedAddressIndex >= 0 ? locations[focusedAddressIndex] : null;
+        if (selectedLocation) return;
+        const center = focusedLocation || locations.find((location): location is MapsLatLngLiteral => Boolean(location));
+        if (center) {
+          map.setCenter(center);
+          map.setZoom(focusedLocation ? 16 : 13);
+        } else {
+          map.setCenter(defaultMapCenter);
+          map.setZoom(12);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) setMapError(errorMessage(error));
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [addresses, focusedAddressId, googleMaps, selectedLocation]);
+
+  useEffect(() => () => {
+    mapClickListenerRef.current?.remove();
+    mapClickListenerRef.current = null;
+    markersRef.current.forEach((marker) => {
+      try {
+        clearMapPin(marker);
+      } catch {
+        // The account page can safely unmount even if Maps has already disposed a pin.
+      }
+    });
+    markersRef.current = [];
+    mapRef.current = null;
+  }, []);
+
+  if (mapError) {
+    return <DeliveryMapFallback onAddAddress={onAddAddress} isConfigured={Boolean(googleMapsApiKey())} embedded detail={mapError} />;
+  }
+
+  return (
+    <section className="flex min-h-[31rem] flex-col overflow-hidden border-b border-sage bg-cream xl:border-b-0 xl:border-r">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+        <div>
+          <p className="font-black text-ink">Choose your delivery pin</p>
+          <p className="text-xs text-slate-500">Tap the map and we’ll fill the delivery details alongside.</p>
+        </div>
+        <div>
+          <button
+            type="button"
+            className="rounded-xl bg-brand px-3 py-2 text-xs font-bold text-white transition hover:bg-emerald-800"
+            onClick={onAddAddress}
+          >
+            Add details
+          </button>
+        </div>
+      </div>
+      <div className="relative min-h-[21rem] flex-1">
+        <div ref={mapElementRef} className="absolute inset-0 w-full bg-slate-200" aria-label="Delivery address map" />
+        <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full bg-ink/90 px-4 py-2 text-center text-xs font-bold text-white shadow-lg">
+          Tap anywhere to place your delivery pin
+        </div>
+      </div>
+    </section>
+  );
+}
 
 export function AddressesPanel() {
   const [addresses, setAddresses] = useState<Address[] | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState(emptyAddressForm);
+  const [selectedLocation, setSelectedLocation] = useState<MapsLatLngLiteral | null>(null);
+  const [pinStatus, setPinStatus] = useState<'idle' | 'resolved' | 'needs-review'>('idle');
+  const [focusedAddressId, setFocusedAddressId] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     api<{ addresses: Address[] }>('/addresses')
-      .then((response) => setAddresses(response.addresses))
+      .then((response) => {
+        setAddresses(response.addresses);
+        setFocusedAddressId(response.addresses.find((address) => address.is_default)?.id || response.addresses[0]?.id || null);
+      })
       .catch((requestError) => setError(errorMessage(requestError)));
   }, []);
 
@@ -150,7 +565,12 @@ export function AddressesPanel() {
     try {
       const { address } = await api<{ address: Address }>('/addresses', {
         method: 'POST',
-        body: JSON.stringify({ ...form, line2: form.line2 || undefined, state: form.state || undefined }),
+        body: JSON.stringify({
+          ...form,
+          line2: form.line2 || undefined,
+          state: form.state || undefined,
+          ...(selectedLocation ? { latitude: selectedLocation.lat, longitude: selectedLocation.lng } : {}),
+        }),
       });
       setAddresses((current) => {
         const rest = (current || []).map((item) =>
@@ -159,6 +579,9 @@ export function AddressesPanel() {
         return [address, ...rest].sort((a, b) => Number(b.is_default) - Number(a.is_default));
       });
       setForm(emptyAddressForm);
+      setSelectedLocation(null);
+      setPinStatus('idle');
+      setFocusedAddressId(address.id);
       setShowForm(false);
     } catch (requestError) {
       setError(errorMessage(requestError));
@@ -172,6 +595,7 @@ export function AddressesPanel() {
     try {
       await api(`/addresses/${id}`, { method: 'DELETE' });
       setAddresses((current) => (current || []).filter((item) => item.id !== id));
+      if (focusedAddressId === id) setFocusedAddressId(null);
     } catch (requestError) {
       setError(errorMessage(requestError));
     }
@@ -186,127 +610,200 @@ export function AddressesPanel() {
           .map((item) => ({ ...item, is_default: item.id === id }))
           .sort((a, b) => Number(b.is_default) - Number(a.is_default)),
       );
+      setFocusedAddressId(id);
     } catch (requestError) {
       setError(errorMessage(requestError));
     }
   }
 
+  function revealAddressEditor() {
+    setShowForm(true);
+    window.requestAnimationFrame(() => {
+      if (window.matchMedia('(max-width: 1279px)').matches) {
+        formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  }
+
+  function handlePlaceSelected(place: GooglePlace | undefined, pinLocation?: MapsLatLngLiteral) {
+    const geometryLocation = place?.geometry?.location;
+    const location = pinLocation || (geometryLocation ? { lat: geometryLocation.lat(), lng: geometryLocation.lng() } : null);
+
+    setForm((current) => {
+      if (!place) {
+        return { ...current, line1: '', line2: '', city: '', state: '', postalCode: '', country: 'Malaysia' };
+      }
+      const streetNumber = placeComponent(place, 'street_number');
+      const route = placeComponent(place, 'route');
+      return {
+        ...current,
+        line1: [streetNumber, route].filter(Boolean).join(' ') || place.formatted_address || current.line1,
+        line2: placeComponent(place, 'subpremise') || current.line2,
+        city: placeComponent(place, 'locality')
+          || placeComponent(place, 'postal_town')
+          || placeComponent(place, 'administrative_area_level_2')
+          || current.city,
+        state: placeComponent(place, 'administrative_area_level_1') || current.state,
+        postalCode: placeComponent(place, 'postal_code') || current.postalCode,
+        country: placeComponent(place, 'country') || current.country,
+      };
+    });
+    setSelectedLocation(location);
+    setPinStatus(location ? (place ? 'resolved' : 'needs-review') : 'idle');
+    setFocusedAddressId(null);
+    revealAddressEditor();
+  }
+
+  function openAddressForm() {
+    setForm(emptyAddressForm);
+    setSelectedLocation(null);
+    setPinStatus('idle');
+    setFocusedAddressId(null);
+    revealAddressEditor();
+  }
+
+  function closeAddressForm() {
+    setForm(emptyAddressForm);
+    setSelectedLocation(null);
+    setPinStatus('idle');
+    setFocusedAddressId(addresses?.find((address) => address.is_default)?.id || addresses?.[0]?.id || null);
+    setShowForm(false);
+  }
+
   return (
-    <PanelShell title="Delivery addresses" subtitle="Save multiple addresses and pick one as your default.">
+    <PanelShell title="Delivery addresses" subtitle="Keep accurate drop-off points ready for a faster, smoother checkout.">
       <InlineError message={error} />
       {!addresses ? (
-        <p className="text-slate-500">Loading…</p>
+        <div className="grid min-h-72 place-items-center rounded-3xl bg-cream text-sm font-semibold text-slate-500">
+          Loading your delivery locations…
+        </div>
       ) : (
-        <>
-          {addresses.length === 0 && !showForm && (
-            <EmptyState>No addresses yet. Add your first delivery address below.</EmptyState>
-          )}
-          <div className="grid gap-4 md:grid-cols-2">
-            {addresses.map((address) => (
-              <div key={address.id} className="rounded-2xl border border-sage p-5">
-                <div className="flex items-center justify-between">
-                  <p className="font-bold">{address.label}</p>
-                  {address.is_default && (
-                    <span className="rounded-full bg-sage px-3 py-1 text-xs font-bold uppercase tracking-wider text-brand">
-                      Default
-                    </span>
-                  )}
-                </div>
-                <p className="mt-2 text-sm text-slate-600">
-                  {address.recipient_name} · {address.phone}
-                </p>
-                <p className="mt-1 text-sm text-slate-600">
-                  {address.line1}
-                  {address.line2 ? `, ${address.line2}` : ''}
-                </p>
-                <p className="text-sm text-slate-600">
-                  {address.postal_code} {address.city}
-                  {address.state ? `, ${address.state}` : ''}, {address.country}
-                </p>
-                <div className="mt-4 flex gap-4">
-                  {!address.is_default && (
-                    <button
-                      type="button"
-                      className="text-sm font-bold text-brand hover:underline"
-                      onClick={() => makeDefault(address.id)}
-                    >
-                      Set as default
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="text-sm font-bold text-red-600 hover:underline"
-                    onClick={() => remove(address.id)}
-                  >
-                    Remove
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
+        <div className="overflow-hidden rounded-3xl border border-sage bg-white shadow-sm xl:grid xl:grid-cols-[minmax(0,1.2fr)_minmax(26rem,0.85fr)]">
+          <DeliveryMapBoundary onAddAddress={openAddressForm} embedded>
+            <AddressMap
+              addresses={addresses}
+              selectedLocation={selectedLocation}
+              focusedAddressId={focusedAddressId}
+              onAddAddress={openAddressForm}
+              onMapAddressSelected={handlePlaceSelected}
+            />
+          </DeliveryMapBoundary>
           {showForm ? (
-            <form onSubmit={submit} className="mt-6 rounded-2xl bg-cream p-5">
-              <p className="mb-4 font-bold">New address</p>
-              <div className="grid gap-x-4 md:grid-cols-2">
-                <input
-                  className="field"
-                  placeholder="Label (Home, Office…)"
-                  required
-                  value={form.label}
-                  onChange={(event) => setForm({ ...form, label: event.target.value })}
-                />
-                <input
-                  className="field"
-                  placeholder="Recipient name"
-                  required
-                  minLength={2}
-                  value={form.recipientName}
-                  onChange={(event) => setForm({ ...form, recipientName: event.target.value })}
-                />
-                <input
-                  className="field"
-                  placeholder="Phone"
-                  required
-                  minLength={5}
-                  value={form.phone}
-                  onChange={(event) => setForm({ ...form, phone: event.target.value })}
-                />
-                <input
-                  className="field"
-                  placeholder="Address line 1"
-                  required
-                  minLength={3}
-                  value={form.line1}
-                  onChange={(event) => setForm({ ...form, line1: event.target.value })}
-                />
-                <input
-                  className="field"
-                  placeholder="Address line 2 (optional)"
-                  value={form.line2}
-                  onChange={(event) => setForm({ ...form, line2: event.target.value })}
-                />
-                <input
-                  className="field"
-                  placeholder="City"
-                  required
-                  minLength={2}
-                  value={form.city}
-                  onChange={(event) => setForm({ ...form, city: event.target.value })}
-                />
-                <input
-                  className="field"
-                  placeholder="State (optional)"
-                  value={form.state}
-                  onChange={(event) => setForm({ ...form, state: event.target.value })}
-                />
-                <input
-                  className="field"
-                  placeholder="Postal code"
-                  required
-                  minLength={3}
-                  value={form.postalCode}
-                  onChange={(event) => setForm({ ...form, postalCode: event.target.value })}
-                />
+            <form ref={formRef} onSubmit={submit} className="min-w-0 bg-white p-5 sm:p-6">
+              <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Delivery details</p>
+                  <h3 className="mt-1 text-xl font-black text-ink">Confirm your drop-off</h3>
+                  <p className="mt-1 text-sm text-slate-500">The map pin and address fields below are saved together.</p>
+                </div>
+                <span className={`rounded-full px-3 py-1 text-xs font-bold ${selectedLocation ? 'bg-emerald-100 text-emerald-800' : 'bg-sage text-brand'}`}>
+                  {selectedLocation ? 'Pin set' : 'No pin yet'}
+                </span>
+              </div>
+              <GoogleAddressField
+                value={form.line1}
+                autoFocus
+                onChange={(value) => {
+                  setSelectedLocation(null);
+                  setPinStatus('idle');
+                  setForm({ ...form, line1: value });
+                }}
+                onPlaceSelected={handlePlaceSelected}
+              />
+              <div className={`mb-5 rounded-2xl border p-3 text-sm ${selectedLocation ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : 'border-sage bg-cream text-slate-600'}`}>
+                <p className="font-bold">{selectedLocation ? 'Delivery pin linked' : 'Choose a precise drop-off point'}</p>
+                <p className="mt-1 text-xs">
+                  {pinStatus === 'needs-review'
+                    ? 'Your pin is set, but Google could not resolve the street. Complete the address manually before saving.'
+                    : selectedLocation
+                      ? 'This location will be saved with the exact point you selected on the map.'
+                      : 'Search for an address or tap the map. You can still save an address manually.'}
+                </p>
+              </div>
+              <div className="grid gap-x-4 sm:grid-cols-2">
+                <label className="block text-sm font-bold text-slate-700">
+                  <span className="mb-1.5 block">Location label</span>
+                  <input
+                    className="field"
+                    placeholder="Home, Office…"
+                    required
+                    value={form.label}
+                    onChange={(event) => setForm({ ...form, label: event.target.value })}
+                  />
+                </label>
+                <label className="block text-sm font-bold text-slate-700">
+                  <span className="mb-1.5 block">Recipient name</span>
+                  <input
+                    className="field"
+                    placeholder="Full name"
+                    required
+                    minLength={2}
+                    value={form.recipientName}
+                    onChange={(event) => setForm({ ...form, recipientName: event.target.value })}
+                  />
+                </label>
+                <label className="block text-sm font-bold text-slate-700">
+                  <span className="mb-1.5 block">Phone number</span>
+                  <input
+                    className="field"
+                    placeholder="01X-XXXXXXX"
+                    required
+                    minLength={5}
+                    value={form.phone}
+                    onChange={(event) => setForm({ ...form, phone: event.target.value })}
+                  />
+                </label>
+                <label className="block text-sm font-bold text-slate-700">
+                  <span className="mb-1.5 block">Address line 2 <span className="font-normal text-slate-400">(optional)</span></span>
+                  <input
+                    className="field"
+                    placeholder="Unit, floor, building"
+                    value={form.line2}
+                    onChange={(event) => setForm({ ...form, line2: event.target.value })}
+                  />
+                </label>
+                <label className="block text-sm font-bold text-slate-700">
+                  <span className="mb-1.5 block">City</span>
+                  <input
+                    className="field"
+                    placeholder="City"
+                    required
+                    minLength={2}
+                    value={form.city}
+                    onChange={(event) => setForm({ ...form, city: event.target.value })}
+                  />
+                </label>
+                <label className="block text-sm font-bold text-slate-700">
+                  <span className="mb-1.5 block">State <span className="font-normal text-slate-400">(optional)</span></span>
+                  <input
+                    className="field"
+                    placeholder="State"
+                    value={form.state}
+                    onChange={(event) => setForm({ ...form, state: event.target.value })}
+                  />
+                </label>
+                <label className="block text-sm font-bold text-slate-700">
+                  <span className="mb-1.5 block">Postal code</span>
+                  <input
+                    className="field"
+                    placeholder="Postcode"
+                    required
+                    minLength={3}
+                    value={form.postalCode}
+                    onChange={(event) => setForm({ ...form, postalCode: event.target.value })}
+                  />
+                </label>
+                <label className="block text-sm font-bold text-slate-700">
+                  <span className="mb-1.5 block">Country</span>
+                  <input
+                    className="field"
+                    placeholder="Country"
+                    required
+                    minLength={2}
+                    value={form.country}
+                    onChange={(event) => setForm({ ...form, country: event.target.value })}
+                  />
+                </label>
               </div>
               <label className="mb-4 flex items-center gap-2 text-sm text-slate-600">
                 <input
@@ -316,32 +813,106 @@ export function AddressesPanel() {
                 />
                 Use as my default address
               </label>
-              <div className="flex gap-3">
+              <div className="flex flex-wrap gap-3">
                 <button
                   className="rounded-xl bg-brand px-5 py-2.5 font-bold text-white transition hover:bg-emerald-800 disabled:opacity-60"
                   disabled={saving}
                 >
-                  {saving ? 'Saving…' : 'Save address'}
+                  {saving ? 'Saving…' : 'Save delivery address'}
                 </button>
                 <button
                   type="button"
                   className="rounded-xl border border-sage px-5 py-2.5 font-bold transition hover:bg-sage"
-                  onClick={() => setShowForm(false)}
+                  onClick={closeAddressForm}
                 >
                   Cancel
                 </button>
               </div>
             </form>
           ) : (
-            <button
-              type="button"
-              className="mt-6 rounded-xl bg-brand px-5 py-2.5 font-bold text-white transition hover:bg-emerald-800"
-              onClick={() => setShowForm(true)}
-            >
-              Add address
-            </button>
+            <section className="flex min-h-[31rem] min-w-0 flex-col bg-white p-5 sm:p-6">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Delivery details</p>
+                  <h3 className="mt-1 text-lg font-black text-ink">Saved locations</h3>
+                  <p className="mt-1 text-sm text-slate-500">Choose one to view its pin, or tap the map to add a new drop-off.</p>
+                </div>
+                <span className="rounded-full bg-sage px-3 py-1 text-xs font-bold text-brand">
+                  {addresses.length} saved
+                </span>
+              </div>
+              <div className="mt-4 max-h-[22rem] flex-1 space-y-3 overflow-y-auto pr-1 xl:max-h-none">
+                {addresses.length === 0 ? (
+                  <EmptyState>Tap the map to choose your first delivery pin, then add the details here.</EmptyState>
+                ) : (
+                  addresses.map((address) => {
+                    const isFocused = address.id === focusedAddressId;
+                    return (
+                      <div
+                        key={address.id}
+                        className={`rounded-2xl border p-3 transition ${isFocused ? 'border-brand bg-emerald-50 shadow-sm' : 'border-sage bg-white hover:border-brand/60'}`}
+                      >
+                        <button
+                          type="button"
+                          className="block w-full text-left"
+                          aria-pressed={isFocused}
+                          onClick={() => {
+                            setSelectedLocation(null);
+                            setPinStatus('idle');
+                            setFocusedAddressId(address.id);
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <p className="font-bold text-ink">{address.label}</p>
+                            {address.is_default && (
+                              <span className="rounded-full bg-brand px-2.5 py-1 text-[10px] font-black uppercase tracking-wider text-white">
+                                Default
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-2 text-sm font-semibold text-slate-700">
+                            {address.line1}{address.line2 ? `, ${address.line2}` : ''}
+                          </p>
+                          <p className="mt-0.5 text-xs text-slate-500">
+                            {address.postal_code} {address.city}{address.state ? `, ${address.state}` : ''}
+                          </p>
+                        </button>
+                        <div className="mt-3 flex items-center justify-between gap-3 border-t border-sage pt-3">
+                          <span className="text-xs text-slate-500">{address.recipient_name}</span>
+                          <div className="flex items-center gap-3">
+                            {!address.is_default && (
+                              <button
+                                type="button"
+                                className="text-xs font-bold text-brand hover:underline"
+                                onClick={() => void makeDefault(address.id)}
+                              >
+                                Make default
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="text-xs font-bold text-red-600 hover:underline"
+                              onClick={() => void remove(address.id)}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+              <button
+                type="button"
+                className="mt-4 w-full rounded-xl bg-brand px-4 py-3 text-sm font-bold text-white transition hover:bg-emerald-800"
+                onClick={openAddressForm}
+              >
+                + Add delivery location
+              </button>
+            </section>
           )}
-        </>
+        </div>
       )}
     </PanelShell>
   );
@@ -431,6 +1002,8 @@ function cartLineUnitPrice(line: CartLine) {
 
 export function RestaurantMenuPanel() {
   const [restaurants, setRestaurants] = useState<Restaurant[] | null>(null);
+  const [addresses, setAddresses] = useState<Address[] | null>(null);
+  const [selectedAddressId, setSelectedAddressId] = useState('');
   const [menu, setMenu] = useState<RestaurantMenu | null>(null);
   const [menuLoading, setMenuLoading] = useState(false);
   const [customizing, setCustomizing] = useState<PublicMenuItem | null>(null);
@@ -442,6 +1015,12 @@ export function RestaurantMenuPanel() {
   useEffect(() => {
     api<{ restaurants: Restaurant[] }>('/restaurants')
       .then((response) => setRestaurants(response.restaurants))
+      .catch((requestError) => setError(errorMessage(requestError)));
+    api<{ addresses: Address[] }>('/addresses')
+      .then((response) => {
+        setAddresses(response.addresses);
+        setSelectedAddressId(response.addresses.find((address) => address.is_default)?.id || response.addresses[0]?.id || '');
+      })
       .catch((requestError) => setError(errorMessage(requestError)));
   }, []);
 
@@ -467,11 +1046,18 @@ export function RestaurantMenuPanel() {
 
   async function checkout() {
     if (!menu || cart.length === 0) return;
+    if (!selectedAddressId) {
+      setError('Add a delivery address in Account → Addresses before placing this order.');
+      return;
+    }
     setError(''); setNotice(''); setPlacing(true);
     try {
       const { order } = await api<{ order: Order }>('/orders', {
         method: 'POST',
-        body: JSON.stringify({ items: cart.map((line) => ({ menuItemId: line.item.id, quantity: line.quantity, variationOptionIds: line.variationOptionIds, addOnIds: line.addOnIds })) }),
+        body: JSON.stringify({
+          items: cart.map((line) => ({ menuItemId: line.item.id, quantity: line.quantity, variationOptionIds: line.variationOptionIds, addOnIds: line.addOnIds })),
+          addressId: selectedAddressId,
+        }),
       });
       setCart([]);
       setNotice(`Order placed at ${menu.restaurant.name}. Order ${order.id.slice(0, 8).toUpperCase()} is pending confirmation.`);
@@ -485,16 +1071,17 @@ export function RestaurantMenuPanel() {
     {!menu ? (!restaurants ? <p className="text-slate-500">Loading restaurants…</p> : <div className="grid gap-4 md:grid-cols-2">{restaurants.map((restaurant) => <button key={restaurant.id} type="button" className="group overflow-hidden rounded-2xl border border-sage text-left transition hover:border-brand hover:shadow-sm" onClick={() => void openRestaurant(restaurant)}><div className="h-24 bg-gradient-to-br from-brand to-emerald-700">{restaurant.bannerUrl && <img src={restaurant.bannerUrl} alt="" className="h-full w-full object-cover" />}</div><div className="relative p-5"><div className="absolute -top-8 grid h-14 w-14 place-items-center overflow-hidden rounded-2xl border-4 border-white bg-sage font-black text-brand">{restaurant.logoUrl ? <img src={restaurant.logoUrl} alt="" className="h-full w-full object-cover" /> : restaurant.name.slice(0, 1)}</div><div className="ml-16"><p className="font-black group-hover:text-brand">{restaurant.name}</p><p className="mt-1 text-sm text-slate-500">{restaurantCuisine(restaurant)} · {restaurant.city}</p></div><div className="mt-4 flex flex-wrap gap-2 text-xs font-bold"><span className={`rounded-full px-2.5 py-1 ${restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{restaurant.status === 'OPEN' ? 'Open' : restaurant.status === 'BUSY' ? 'Busy' : 'Closed'}</span>{restaurant.minimumOrderCents !== undefined && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-600">Min. {formatMoney(restaurant.minimumOrderCents)}</span>}</div></div></button>)}</div>) : <div>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><button type="button" className="text-sm font-bold text-brand hover:underline" onClick={() => { setMenu(null); setCart([]); setNotice(''); }}>← All restaurants</button><span className={`rounded-full px-3 py-1 text-xs font-bold ${menu.restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : menu.restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{menu.restaurant.status === 'OPEN' ? 'Open for orders' : menu.restaurant.status === 'BUSY' ? 'Busy — longer wait' : 'Closed'}</span></div>
       <div className="mb-6 grid gap-4 rounded-2xl border border-sage bg-cream p-4 sm:grid-cols-[minmax(0,1fr)_minmax(260px,340px)]"><div><p className="text-sm font-bold uppercase tracking-[.14em] text-brand">{restaurantCuisine(menu.restaurant)}</p>{menu.restaurant.description && <p className="mt-2 text-sm text-slate-600">{menu.restaurant.description}</p>}<p className="mt-2 text-sm font-semibold text-slate-500">Minimum order: {formatMoney(menu.restaurant.minimumOrderCents || 0)}</p></div><div><p className="mb-2 text-sm font-black text-ink">Business hours</p><RestaurantHours hours={menu.restaurant.businessHours} /></div></div>
-      {menuLoading ? <p className="py-10 text-center text-slate-500">Loading menu…</p> : <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]"><div className="space-y-7">{menu.categories.length === 0 ? <EmptyState>This restaurant has not published menu items yet.</EmptyState> : menu.categories.map((category) => <section key={category.id}><div className="mb-3"><h3 className="text-xl font-black">{category.name}</h3>{category.description && <p className="text-sm text-slate-500">{category.description}</p>}</div><div className="grid gap-3 sm:grid-cols-2">{category.items.map((item) => <button key={item.id} type="button" className="flex gap-3 rounded-2xl border border-sage p-3 text-left transition hover:border-brand hover:shadow-sm" onClick={() => setCustomizing(item)}><div className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1)}</div><div className="min-w-0 flex-1"><p className="font-bold">{item.name}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{item.description || 'Made fresh to order.'}</p><div className="mt-2 flex items-center gap-2"><span className="font-black text-brand">{formatMoney(item.currentPriceCents)}</span>{item.currentPriceCents < item.basePriceCents && <span className="text-xs text-slate-400 line-through">{formatMoney(item.basePriceCents)}</span>}</div><p className="mt-1 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min</p></div></button>)}</div></section>)}</div><CustomerCart cart={cart} restaurant={menu.restaurant} totalCents={cartTotal} placing={placing} onUpdate={(key, quantity) => setCart((current) => quantity === 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity } : line))} onCheckout={() => void checkout()} /></div>}
+      {menuLoading ? <p className="py-10 text-center text-slate-500">Loading menu…</p> : <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]"><div className="space-y-7">{menu.categories.length === 0 ? <EmptyState>This restaurant has not published menu items yet.</EmptyState> : menu.categories.map((category) => <section key={category.id}><div className="mb-3"><h3 className="text-xl font-black">{category.name}</h3>{category.description && <p className="text-sm text-slate-500">{category.description}</p>}</div><div className="grid gap-3 sm:grid-cols-2">{category.items.map((item) => <button key={item.id} type="button" className="flex gap-3 rounded-2xl border border-sage p-3 text-left transition hover:border-brand hover:shadow-sm" onClick={() => setCustomizing(item)}><div className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1)}</div><div className="min-w-0 flex-1"><p className="font-bold">{item.name}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{item.description || 'Made fresh to order.'}</p><div className="mt-2 flex items-center gap-2"><span className="font-black text-brand">{formatMoney(item.currentPriceCents)}</span>{item.currentPriceCents < item.basePriceCents && <span className="text-xs text-slate-400 line-through">{formatMoney(item.basePriceCents)}</span>}</div><p className="mt-1 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min</p></div></button>)}</div></section>)}</div><CustomerCart cart={cart} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartTotal} placing={placing} onAddressChange={setSelectedAddressId} onUpdate={(key, quantity) => setCart((current) => quantity === 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity } : line))} onCheckout={() => void checkout()} /></div>}
     </div>}
     {customizing && <MenuItemCustomizer item={customizing} onClose={() => setCustomizing(null)} onAdd={addLine} />}
   </PanelShell>;
 }
 
-function CustomerCart({ cart, restaurant, totalCents, placing, onUpdate, onCheckout }: { cart: CartLine[]; restaurant: Restaurant; totalCents: number; placing: boolean; onUpdate: (key: string, quantity: number) => void; onCheckout: () => void }) {
+function CustomerCart({ cart, restaurant, addresses, selectedAddressId, totalCents, placing, onAddressChange, onUpdate, onCheckout }: { cart: CartLine[]; restaurant: Restaurant; addresses: Address[] | null; selectedAddressId: string; totalCents: number; placing: boolean; onAddressChange: (id: string) => void; onUpdate: (key: string, quantity: number) => void; onCheckout: () => void }) {
   const canOrder = restaurant.status === 'OPEN' || restaurant.status === 'BUSY';
   const meetsMinimum = totalCents >= (restaurant.minimumOrderCents || 0);
-  return <aside className="h-fit rounded-2xl bg-ink p-5 text-white lg:sticky lg:top-5"><p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">Your order</p><h3 className="mt-1 text-xl font-black">Cart</h3>{cart.length === 0 ? <p className="mt-5 text-sm text-slate-300">Add items from the menu to begin your order.</p> : <div className="mt-5 space-y-4">{cart.map((line) => <div key={line.key} className="border-b border-white/10 pb-4"><div className="flex gap-3"><div className="min-w-0 flex-1"><p className="font-bold">{line.item.name}</p><p className="mt-1 text-xs text-slate-300">{[...line.variationOptionIds, ...line.addOnIds].map((id) => allItemOptions(line.item).find((option) => option.id === id)?.name).filter(Boolean).join(', ') || 'Standard'}</p></div><p className="font-bold">{formatMoney(cartLineUnitPrice(line) * line.quantity)}</p></div><div className="mt-3 flex items-center gap-3"><button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity - 1)}>−</button><span className="w-4 text-center text-sm font-bold">{line.quantity}</span><button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity + 1)}>+</button></div></div>)}<div className="flex items-center justify-between pt-1 text-lg font-black"><span>Total</span><span>{formatMoney(totalCents)}</span></div><p className="text-xs text-slate-300">Calculated from the live menu. The server confirms all prices at checkout.</p>{!meetsMinimum && <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Add {formatMoney((restaurant.minimumOrderCents || 0) - totalCents)} to reach the minimum order.</p>}<button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canOrder || !meetsMinimum || placing} onClick={onCheckout}>{placing ? 'Placing order…' : !canOrder ? 'Restaurant is closed' : 'Place order'}</button></div>}</aside>;
+  const canCheckout = canOrder && meetsMinimum && Boolean(selectedAddressId) && !placing;
+  return <aside className="h-fit rounded-2xl bg-ink p-5 text-white lg:sticky lg:top-5"><p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">Your order</p><h3 className="mt-1 text-xl font-black">Cart</h3>{cart.length === 0 ? <p className="mt-5 text-sm text-slate-300">Add items from the menu to begin your order.</p> : <div className="mt-5 space-y-4">{cart.map((line) => <div key={line.key} className="border-b border-white/10 pb-4"><div className="flex gap-3"><div className="min-w-0 flex-1"><p className="font-bold">{line.item.name}</p><p className="mt-1 text-xs text-slate-300">{[...line.variationOptionIds, ...line.addOnIds].map((id) => allItemOptions(line.item).find((option) => option.id === id)?.name).filter(Boolean).join(', ') || 'Standard'}</p></div><p className="font-bold">{formatMoney(cartLineUnitPrice(line) * line.quantity)}</p></div><div className="mt-3 flex items-center gap-3"><button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity - 1)}>−</button><span className="w-4 text-center text-sm font-bold">{line.quantity}</span><button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity + 1)}>+</button></div></div>)}<div className="flex items-center justify-between pt-1 text-lg font-black"><span>Total</span><span>{formatMoney(totalCents)}</span></div><p className="text-xs text-slate-300">Calculated from the live menu. The server confirms all prices at checkout.</p>{!meetsMinimum && <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Add {formatMoney((restaurant.minimumOrderCents || 0) - totalCents)} to reach the minimum order.</p>}{addresses && addresses.length > 0 ? <label className="block text-sm font-bold text-white">Delivery address<select className="field mt-2 !mb-0 bg-white text-ink" value={selectedAddressId} onChange={(event) => onAddressChange(event.target.value)}><option value="">Choose a saved address</option>{addresses.map((address) => <option key={address.id} value={address.id}>{address.label} · {address.line1}, {address.city}</option>)}</select></label> : addresses && addresses.length === 0 ? <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Add a delivery address in Account → Addresses before placing this order.</p> : <p className="text-xs text-slate-300">Loading your saved delivery addresses…</p>}<button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canCheckout} onClick={onCheckout}>{placing ? 'Placing order…' : !canOrder ? 'Restaurant is closed' : !selectedAddressId ? 'Choose a delivery address' : 'Place order'}</button></div>}</aside>;
 }
 
 function MenuItemCustomizer({ item, onClose, onAdd }: { item: PublicMenuItem; onClose: () => void; onAdd: (line: Omit<CartLine, 'key'>) => void }) {

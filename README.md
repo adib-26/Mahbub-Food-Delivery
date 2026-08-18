@@ -20,6 +20,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Restaurant browser with cuisine tags, business hours, menu-first ordering, guided option selection, and a calculated cart
 - Server-authoritative checkout: clients submit menu item IDs, a delivery address, and an optional coupon; prices, item discounts, coupon discounts, selection rules, and minimum orders are recalculated on the API
 - Order history with line items, coupon savings, delivery address, rider name, and a status timeline
+- Notification center with unread tracking, order lifecycle alerts, channel preferences, email delivery, push permission, and live polling
 - Payment-method references only — provider token, brand, and last four digits; never raw card data
 - Reviews restricted to delivered orders
 - Loyalty balance and ledger (1 point per RM 1 on delivered orders)
@@ -27,7 +28,8 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 
 ### Restaurant owner
 
-- Role-based registration (`Customer`, `Restaurant owner`, or `Rider`) and a protected restaurant workspace
+- Role-based registration and sign-in (`Customer`, `Restaurant owner`, or `Rider`) with the correct workspace opened for each account
+- Multi-restaurant owner workspace: choose a managed restaurant, claim an unassigned existing restaurant, or create a new one
 - Restaurant profile management: logo and banner (JPG, PNG, or WebP), address, phone, description, and cuisine categories
 - Weekly business hours for every day, delivery radius, minimum order, and Open / Busy / Closed controls
 - Menu catalogue with categories, item pricing, image uploads, display order, availability, and preparation times
@@ -155,12 +157,18 @@ SMTP_PORT=1025
 SMTP_USER=
 SMTP_PASSWORD=
 SMTP_FROM=no-reply@mahbub-food.local
+PENDING_ORDER_EXPIRY_HOURS=2
+VITE_GOOGLE_MAPS_API_KEY=your-browser-restricted-google-maps-key
+VITE_GOOGLE_MAPS_MAP_ID=344249d71a3e2b5d34632aae
 ```
 
 Notes:
 
 - For **local `npm run dev`**, `SMTP_HOST=localhost` and `DATABASE_URL=…@localhost:5432…` are correct because Mailpit and Postgres are published on the host.
+- The web Vite config reads the root `.env`, so add `VITE_GOOGLE_MAPS_API_KEY` and `VITE_GOOGLE_MAPS_MAP_ID` there for local development (or export them before starting Vite). Vite does not load arbitrary TOML files automatically.
 - For the **API container**, `docker-compose.yml` overrides `SMTP_HOST=mailpit` and `DATABASE_URL=…@db:5432…` so those services resolve on the Compose network.
+- Pending orders that have not been accepted within `PENDING_ORDER_EXPIRY_HOURS` (2 by default) are automatically cancelled. The API checks at startup, every 15 minutes, and whenever customer or restaurant order lists are loaded.
+- The customer **Account → Addresses** panel uses the Google Maps JavaScript API in satellite-with-labels mode, Places address autocomplete, postcode geocoding, and map-tap delivery pin selection. Its Map ID is `344249d71a3e2b5d34632aae` (or override it with `VITE_GOOGLE_MAPS_MAP_ID`). Enable **Maps JavaScript API**, **Places API**, **Geocoding API**, and billing in Google Cloud, then add a browser key to `VITE_GOOGLE_MAPS_API_KEY`. Restrict that key to your web app’s HTTP referrers. With Docker Compose, the key and Map ID are passed to the web image at build time; rebuild after changing either.
 
 ## Database schema
 
@@ -217,7 +225,14 @@ PATCH  /api/payment-methods/:id/default
 GET    /api/reviews
 POST   /api/reviews
 GET    /api/loyalty
+GET    /api/notifications
+PATCH  /api/notifications/:id/read
+POST   /api/notifications/read-all
+GET    /api/notification-preferences
+PUT    /api/notification-preferences
 ```
+
+Order placement, restaurant acceptance, rider pickup, and delivery create notification events for the customer. Email deliveries are sent through the configured SMTP transport; SMS and push deliveries are recorded as queued channel work until a provider is configured. The notification center polls for new events every 30 seconds and exposes delivery-channel preferences for email, SMS, push, and real-time updates.
 
 ### Customer menu and checkout (bearer access token)
 
@@ -233,9 +248,11 @@ POST /api/orders
 ### Restaurant owner (bearer access token, `RESTAURANT` role)
 
 ```
+GET    /api/owner/restaurants
 GET    /api/owner/restaurant
 POST   /api/owner/restaurant
 PUT    /api/owner/restaurant
+POST   /api/owner/restaurant/:id/claim
 GET    /api/owner/orders
 PATCH  /api/owner/orders/:id
 GET    /api/owner/menu
@@ -247,7 +264,7 @@ PUT    /api/owner/menu/items/:id
 DELETE /api/owner/menu/items/:id
 ```
 
-The first `POST /api/owner/restaurant` creates the owner’s restaurant; later saves use `PUT`. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, or `READY`. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are validated and stored as compact data URLs in this starter; for production on AWS, replace with presigned S3 / CloudFront uploads.
+`GET /api/owner/restaurants` returns restaurants already managed by the owner plus unassigned restaurants available to claim. `POST /api/owner/restaurant` creates another restaurant; profile, menu, and order endpoints accept an optional `?restaurantId=` so each workspace is scoped to the selected restaurant. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, or `READY`. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are validated and stored as compact data URLs in this starter; for production on AWS, replace with presigned S3 / CloudFront uploads.
 
 ### Rider (bearer access token, `RIDER` role)
 

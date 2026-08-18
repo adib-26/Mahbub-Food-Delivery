@@ -4,7 +4,7 @@ DO $$ BEGIN CREATE TYPE order_status AS ENUM ('PENDING','CONFIRMED','PREPARING',
 CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), email CITEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, full_name TEXT NOT NULL, phone TEXT, role user_role NOT NULL DEFAULT 'CUSTOMER', email_verified_at TIMESTAMPTZ, loyalty_points INT NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS auth_tokens (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('VERIFY_EMAIL','RESET_PASSWORD','REFRESH')), expires_at TIMESTAMPTZ NOT NULL, consumed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS auth_tokens_lookup_idx ON auth_tokens(token_hash, type);
-CREATE TABLE IF NOT EXISTS addresses (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, label TEXT NOT NULL, recipient_name TEXT NOT NULL, phone TEXT NOT NULL, line1 TEXT NOT NULL, line2 TEXT, city TEXT NOT NULL, state TEXT, postal_code TEXT NOT NULL, country TEXT NOT NULL DEFAULT 'Malaysia', is_default BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now()); CREATE UNIQUE INDEX IF NOT EXISTS one_default_address ON addresses(user_id) WHERE is_default;
+CREATE TABLE IF NOT EXISTS addresses (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, label TEXT NOT NULL, recipient_name TEXT NOT NULL, phone TEXT NOT NULL, line1 TEXT NOT NULL, line2 TEXT, city TEXT NOT NULL, state TEXT, postal_code TEXT NOT NULL, country TEXT NOT NULL DEFAULT 'Malaysia', is_default BOOLEAN NOT NULL DEFAULT false, latitude DOUBLE PRECISION, longitude DOUBLE PRECISION, created_at TIMESTAMPTZ NOT NULL DEFAULT now()); ALTER TABLE addresses ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION; ALTER TABLE addresses ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION; CREATE UNIQUE INDEX IF NOT EXISTS one_default_address ON addresses(user_id) WHERE is_default;
 CREATE TABLE IF NOT EXISTS favorites (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, restaurant_id UUID NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(user_id, restaurant_id));
 CREATE TABLE IF NOT EXISTS orders (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), status order_status NOT NULL DEFAULT 'PENDING', total_cents INT NOT NULL CHECK(total_cents >= 0), created_at TIMESTAMPTZ NOT NULL DEFAULT now()); CREATE INDEX IF NOT EXISTS orders_user_created_idx ON orders(user_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS payment_methods (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, provider TEXT NOT NULL, provider_payment_method_id TEXT NOT NULL, brand TEXT, last4 CHAR(4), exp_month SMALLINT, exp_year SMALLINT, is_default BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE(provider, provider_payment_method_id)); CREATE UNIQUE INDEX IF NOT EXISTS one_default_payment_method ON payment_methods(user_id) WHERE is_default;
@@ -24,7 +24,10 @@ ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_radius_km NUMERIC(5,2)
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS minimum_order_cents INT NOT NULL DEFAULT 0 CHECK(minimum_order_cents >= 0);
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS status restaurant_status NOT NULL DEFAULT 'CLOSED';
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
-CREATE UNIQUE INDEX IF NOT EXISTS restaurants_owner_user_idx ON restaurants(owner_user_id) WHERE owner_user_id IS NOT NULL;
+-- One owner may operate more than one restaurant. Ownership is scoped per restaurant
+-- and every owner route verifies the selected restaurant belongs to the signed-in user.
+DROP INDEX IF EXISTS restaurants_owner_user_idx;
+CREATE INDEX IF NOT EXISTS restaurants_owner_user_idx ON restaurants(owner_user_id) WHERE owner_user_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS menu_categories (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   restaurant_id UUID NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
@@ -141,6 +144,43 @@ CREATE TABLE IF NOT EXISTS order_status_events (
 );
 CREATE INDEX IF NOT EXISTS order_status_events_order_idx ON order_status_events(order_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS loyalty_ledger_delivered_order_idx ON loyalty_ledger(order_id) WHERE reason='ORDER_DELIVERED';
+CREATE TABLE IF NOT EXISTS notification_preferences (
+  user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  email_enabled BOOLEAN NOT NULL DEFAULT true,
+  sms_enabled BOOLEAN NOT NULL DEFAULT false,
+  push_enabled BOOLEAN NOT NULL DEFAULT true,
+  realtime_enabled BOOLEAN NOT NULL DEFAULT true,
+  order_updates_enabled BOOLEAN NOT NULL DEFAULT true,
+  promotions_enabled BOOLEAN NOT NULL DEFAULT true,
+  operational_alerts_enabled BOOLEAN NOT NULL DEFAULT true,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS notifications (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  type TEXT NOT NULL CHECK(type IN ('ORDER_PLACED','ORDER_ACCEPTED','RIDER_ASSIGNED','DELIVERED','PROMOTION','LOW_INVENTORY')),
+  category TEXT NOT NULL CHECK(category IN ('ORDER_UPDATE','PROMOTION','OPERATIONAL')),
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  order_id UUID REFERENCES orders(id) ON DELETE SET NULL,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  read_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS notifications_user_created_idx ON notifications(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications(user_id, read_at) WHERE read_at IS NULL;
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  notification_id UUID NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,
+  channel TEXT NOT NULL CHECK(channel IN ('EMAIL','SMS','PUSH','REALTIME')),
+  status TEXT NOT NULL CHECK(status IN ('QUEUED','SENT','DELIVERED','FAILED','SKIPPED')),
+  provider_message_id TEXT,
+  error_message TEXT,
+  delivered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(notification_id, channel)
+);
+CREATE INDEX IF NOT EXISTS notification_deliveries_status_idx ON notification_deliveries(status, created_at);
 INSERT INTO restaurants(id, name, cuisine, city) VALUES
   ('11111111-1111-4111-8111-111111111111','Mahbub Bistro','Malaysian','Kuala Lumpur'),
   ('22222222-2222-4222-8222-222222222222','Nasi Kandar Corner','Mamak','Penang'),

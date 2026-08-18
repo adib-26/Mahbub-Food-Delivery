@@ -4,15 +4,18 @@ import { z } from 'zod';
 import { type PoolClient } from 'pg';
 import { auth, hashPassword, hashToken, issueTokens, randomToken, verifyPassword } from './auth';
 import { pool, tx } from './db';
-import { sendLink } from './mailer';
+import { sendLink, sendNotificationEmail } from './mailer';
 
 export const router = Router();
 
 const emailSchema = z.string().trim().email().transform((value) => value.toLowerCase());
 const passwordSchema = z.string().min(8).max(72);
+const accountRoleSchema = z.enum(['CUSTOMER', 'RESTAURANT', 'RIDER']);
 const genericEmailMessage = 'If an account exists, an email has been sent.';
 const restaurantStatusSchema = z.enum(['OPEN', 'BUSY', 'CLOSED']);
+const restaurantIdQuerySchema = z.object({ restaurantId: z.string().uuid().optional() });
 const restaurantDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
+const pendingOrderExpiryHours = Math.max(1, Number(process.env.PENDING_ORDER_EXPIRY_HOURS) || 2);
 const restaurantImageSchema = z
   .string()
   .max(1_500_000)
@@ -100,19 +103,159 @@ const restaurantOrderActionSchema = z.object({
 type CheckoutLine = z.infer<typeof checkoutSchema>['items'][number];
 class OrderValidationError extends Error {}
 
-async function ownedRestaurantId(userId: string) {
-  return (await pool.query<{ id: string }>('SELECT id FROM restaurants WHERE owner_user_id=$1', [userId])).rows[0]?.id;
+async function ownedRestaurantId(userId: string, requestedRestaurantId?: string) {
+  if (requestedRestaurantId) {
+    return (await pool.query<{ id: string }>('SELECT id FROM restaurants WHERE id=$1 AND owner_user_id=$2', [requestedRestaurantId, userId])).rows[0]?.id;
+  }
+  return (await pool.query<{ id: string }>('SELECT id FROM restaurants WHERE owner_user_id=$1 ORDER BY created_at', [userId])).rows[0]?.id;
 }
 
 async function isRider(userId: string) {
   return Boolean((await pool.query("SELECT 1 FROM users WHERE id=$1 AND role='RIDER'", [userId])).rowCount);
 }
 
-async function addOrderStatusEvent(client: PoolClient, orderId: string, status: string, actorUserId: string, note?: string) {
+async function addOrderStatusEvent(client: PoolClient, orderId: string, status: string, actorUserId?: string, note?: string) {
   await client.query(
     'INSERT INTO order_status_events(order_id, status, actor_user_id, note) VALUES($1,$2,$3,$4)',
-    [orderId, status, actorUserId, note || null],
+    [orderId, status, actorUserId || null, note || null],
   );
+}
+
+export async function expireStalePendingOrders() {
+  return tx(async (client) => {
+    const expired = await client.query<{ id: string }>(
+      `UPDATE orders
+       SET status='CANCELLED', updated_at=now()
+       WHERE status='PENDING'
+         AND created_at <= now() - ($1::numeric * interval '1 hour')
+       RETURNING id`,
+      [pendingOrderExpiryHours],
+    );
+    for (const order of expired.rows) {
+      await addOrderStatusEvent(
+        client,
+        order.id,
+        'CANCELLED',
+        undefined,
+        `Automatically cancelled because the restaurant did not respond within ${pendingOrderExpiryHours} hour${pendingOrderExpiryHours === 1 ? '' : 's'}.`,
+      );
+    }
+    return expired.rowCount || 0;
+  });
+}
+
+type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'PROMOTION' | 'LOW_INVENTORY';
+type NotificationCategory = 'ORDER_UPDATE' | 'PROMOTION' | 'OPERATIONAL';
+
+const notificationCategoryFor: Record<NotificationType, NotificationCategory> = {
+  ORDER_PLACED: 'ORDER_UPDATE',
+  ORDER_ACCEPTED: 'ORDER_UPDATE',
+  RIDER_ASSIGNED: 'ORDER_UPDATE',
+  DELIVERED: 'ORDER_UPDATE',
+  PROMOTION: 'PROMOTION',
+  LOW_INVENTORY: 'OPERATIONAL',
+};
+
+async function queueUserNotification(
+  client: PoolClient,
+  input: { userId: string; type: NotificationType; title: string; message: string; orderId?: string; metadata?: Record<string, unknown> },
+) {
+  const category = notificationCategoryFor[input.type];
+  const notification = (
+    await client.query<{ id: string }>(
+      `INSERT INTO notifications(user_id, type, category, title, message, order_id, metadata)
+       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+      [input.userId, input.type, category, input.title, input.message, input.orderId || null, JSON.stringify(input.metadata || {})],
+    )
+  ).rows[0];
+  const preferences = (
+    await client.query<{
+      email_enabled: boolean;
+      sms_enabled: boolean;
+      push_enabled: boolean;
+      realtime_enabled: boolean;
+      order_updates_enabled: boolean;
+      promotions_enabled: boolean;
+      operational_alerts_enabled: boolean;
+    }>(
+      `INSERT INTO notification_preferences(user_id) VALUES($1)
+       ON CONFLICT (user_id) DO UPDATE SET user_id=EXCLUDED.user_id
+       RETURNING email_enabled, sms_enabled, push_enabled, realtime_enabled,
+                 order_updates_enabled, promotions_enabled, operational_alerts_enabled`,
+      [input.userId],
+    )
+  ).rows[0];
+  const categoryEnabled = category === 'ORDER_UPDATE'
+    ? preferences.order_updates_enabled
+    : category === 'PROMOTION'
+      ? preferences.promotions_enabled
+      : preferences.operational_alerts_enabled;
+  const channels: Array<{ name: 'EMAIL' | 'SMS' | 'PUSH' | 'REALTIME'; enabled: boolean; status: 'QUEUED' | 'DELIVERED' | 'SKIPPED' }> = [
+    { name: 'EMAIL', enabled: categoryEnabled && preferences.email_enabled, status: 'QUEUED' },
+    { name: 'SMS', enabled: categoryEnabled && preferences.sms_enabled, status: 'QUEUED' },
+    { name: 'PUSH', enabled: categoryEnabled && preferences.push_enabled, status: 'QUEUED' },
+    { name: 'REALTIME', enabled: categoryEnabled && preferences.realtime_enabled, status: 'DELIVERED' },
+  ];
+  for (const channel of channels) {
+    await client.query(
+      `INSERT INTO notification_deliveries(notification_id, channel, status, delivered_at)
+       VALUES($1,$2,$3,CASE WHEN $3='DELIVERED' THEN now() ELSE NULL END)`,
+      [notification.id, channel.name, channel.enabled ? channel.status : 'SKIPPED'],
+    );
+  }
+  return notification.id;
+}
+
+async function dispatchNotificationEmail(notificationId: string) {
+  const record = (
+    await pool.query<{ email: string; title: string; message: string }>(
+      `SELECT u.email, n.title, n.message
+       FROM notifications n JOIN users u ON u.id=n.user_id
+       JOIN notification_deliveries d ON d.notification_id=n.id
+       WHERE n.id=$1 AND d.channel='EMAIL' AND d.status='QUEUED'`,
+      [notificationId],
+    )
+  ).rows[0];
+  if (!record) return;
+  try {
+    await sendNotificationEmail(record.email, record.title, record.message);
+    await pool.query(
+      `UPDATE notification_deliveries SET status='SENT', delivered_at=now()
+       WHERE notification_id=$1 AND channel='EMAIL' AND status='QUEUED'`,
+      [notificationId],
+    );
+  } catch (error) {
+    console.error('Notification email delivery failed', error);
+    await pool.query(
+      `UPDATE notification_deliveries SET status='FAILED', error_message=$2
+       WHERE notification_id=$1 AND channel='EMAIL' AND status='QUEUED'`,
+      [notificationId, error instanceof Error ? error.message : 'Email delivery failed'],
+    );
+  }
+}
+
+async function queueOrderNotification(client: PoolClient, orderId: string, type: NotificationType, actorUserId?: string) {
+  const order = (
+    await client.query<{ user_id: string; restaurant_name: string; actor_name: string | null }>(
+      `SELECT o.user_id, COALESCE(r.name, 'Your restaurant') AS restaurant_name,
+              actor.full_name AS actor_name
+       FROM orders o
+       LEFT JOIN restaurants r ON r.id=o.restaurant_id
+       LEFT JOIN users actor ON actor.id=$2
+       WHERE o.id=$1`,
+      [orderId, actorUserId || null],
+    )
+  ).rows[0];
+  if (!order) return undefined;
+  const copy: Record<NotificationType, { title: string; message: string }> = {
+    ORDER_PLACED: { title: 'Order placed', message: `Your order from ${order.restaurant_name} is in the queue. We’ll keep you posted.` },
+    ORDER_ACCEPTED: { title: 'Order accepted', message: `${order.restaurant_name} accepted your order and the kitchen is getting started.` },
+    RIDER_ASSIGNED: { title: 'Rider assigned', message: `${order.actor_name || 'A rider'} is on the way with your order from ${order.restaurant_name}.` },
+    DELIVERED: { title: 'Order delivered', message: `Your order from ${order.restaurant_name} was delivered. Enjoy your meal!` },
+    PROMOTION: { title: 'New promotion for you', message: 'A fresh Mahbub offer is waiting for your next meal.' },
+    LOW_INVENTORY: { title: 'Low inventory alert', message: `${order.restaurant_name} has an item that needs attention.` },
+  };
+  return queueUserNotification(client, { userId: order.user_id, type, orderId, title: copy[type].title, message: copy[type].message });
 }
 
 async function writeMenuItemConfiguration(client: PoolClient, menuItemId: string, body: MenuItemInput) {
@@ -239,11 +382,16 @@ router.post('/auth/register', async (req, res, next) => {
 
 router.post('/auth/login', async (req, res, next) => {
   try {
-    const body = z.object({ email: emailSchema, password: passwordSchema }).parse(req.body);
+    const body = z.object({ email: emailSchema, password: passwordSchema, role: accountRoleSchema.optional() }).parse(req.body);
     const user = (await pool.query('SELECT * FROM users WHERE email=$1', [body.email])).rows[0];
 
     if (!user || !(await verifyPassword(body.password, user.password_hash))) {
       return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    if (body.role && user.role !== body.role) {
+      const accountLabel = user.role === 'RESTAURANT' ? 'Restaurant owner' : user.role === 'RIDER' ? 'Rider' : 'Customer';
+      return res.status(403).json({ error: `This account is registered as ${accountLabel}. Select ${accountLabel} to continue.` });
     }
 
     const tokens = issueTokens(user.id);
@@ -434,16 +582,148 @@ router.get('/me', auth, async (req, res, next) => {
   }
 });
 
+router.get('/notifications', auth, async (req, res, next) => {
+  try {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 100);
+    const notifications = await pool.query(
+      `SELECT n.id, n.type, n.category, n.title, n.message, n.order_id AS "orderId",
+              n.metadata, n.read_at AS "readAt", n.created_at AS "createdAt",
+              COALESCE((SELECT json_agg(json_build_object('channel', d.channel, 'status', d.status) ORDER BY d.channel)
+                        FROM notification_deliveries d WHERE d.notification_id=n.id), '[]'::json) AS deliveries
+       FROM notifications n
+       WHERE n.user_id=$1 ORDER BY n.created_at DESC LIMIT $2`,
+      [req.userId, limit],
+    );
+    const unread = await pool.query(
+      'SELECT COUNT(*)::int AS count FROM notifications WHERE user_id=$1 AND read_at IS NULL',
+      [req.userId],
+    );
+    return res.json({ notifications: notifications.rows, unreadCount: unread.rows[0].count });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch('/notifications/:id/read', auth, async (req, res, next) => {
+  try {
+    const notificationId = z.string().uuid().parse(req.params.id);
+    const notification = (
+      await pool.query(
+        `UPDATE notifications SET read_at=COALESCE(read_at, now())
+         WHERE id=$1 AND user_id=$2
+         RETURNING id, read_at AS "readAt"`,
+        [notificationId, req.userId],
+      )
+    ).rows[0];
+    if (!notification) return res.status(404).json({ error: 'Notification not found' });
+    return res.json({ notification });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/notifications/read-all', auth, async (req, res, next) => {
+  try {
+    await pool.query('UPDATE notifications SET read_at=COALESCE(read_at, now()) WHERE user_id=$1 AND read_at IS NULL', [req.userId]);
+    return res.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/notification-preferences', auth, async (req, res, next) => {
+  try {
+    const preferences = (
+      await pool.query(
+        `INSERT INTO notification_preferences(user_id) VALUES($1)
+         ON CONFLICT (user_id) DO UPDATE SET user_id=EXCLUDED.user_id
+         RETURNING email_enabled AS "emailEnabled", sms_enabled AS "smsEnabled",
+                   push_enabled AS "pushEnabled", realtime_enabled AS "realtimeEnabled",
+                   order_updates_enabled AS "orderUpdatesEnabled", promotions_enabled AS "promotionsEnabled",
+                   operational_alerts_enabled AS "operationalAlertsEnabled"`,
+        [req.userId],
+      )
+    ).rows[0];
+    const user = (await pool.query('SELECT phone FROM users WHERE id=$1', [req.userId])).rows[0];
+    return res.json({ preferences, phone: user?.phone || null });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.put('/notification-preferences', auth, async (req, res, next) => {
+  try {
+    const body = z.object({
+      emailEnabled: z.boolean(),
+      smsEnabled: z.boolean(),
+      pushEnabled: z.boolean(),
+      realtimeEnabled: z.boolean(),
+      orderUpdatesEnabled: z.boolean(),
+      promotionsEnabled: z.boolean(),
+      operationalAlertsEnabled: z.boolean(),
+    }).parse(req.body);
+    const preferences = (
+      await pool.query(
+        `INSERT INTO notification_preferences(
+           user_id, email_enabled, sms_enabled, push_enabled, realtime_enabled,
+           order_updates_enabled, promotions_enabled, operational_alerts_enabled, updated_at
+         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now())
+         ON CONFLICT (user_id) DO UPDATE SET
+           email_enabled=$2, sms_enabled=$3, push_enabled=$4, realtime_enabled=$5,
+           order_updates_enabled=$6, promotions_enabled=$7, operational_alerts_enabled=$8, updated_at=now()
+         RETURNING email_enabled AS "emailEnabled", sms_enabled AS "smsEnabled",
+                   push_enabled AS "pushEnabled", realtime_enabled AS "realtimeEnabled",
+                   order_updates_enabled AS "orderUpdatesEnabled", promotions_enabled AS "promotionsEnabled",
+                   operational_alerts_enabled AS "operationalAlertsEnabled"`,
+        [req.userId, body.emailEnabled, body.smsEnabled, body.pushEnabled, body.realtimeEnabled, body.orderUpdatesEnabled, body.promotionsEnabled, body.operationalAlertsEnabled],
+      )
+    ).rows[0];
+    return res.json({ preferences });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/owner/restaurants', auth, async (req, res, next) => {
+  try {
+    const restaurants = await pool.query(
+      `SELECT r.id, r.name, r.description, r.city, r.logo_url AS "logoUrl", r.banner_url AS "bannerUrl",
+              r.cuisine_categories AS "cuisineCategories", r.status,
+              COUNT(i.id)::int AS "menuItemCount"
+       FROM restaurants r
+       LEFT JOIN menu_items i ON i.restaurant_id=r.id
+       WHERE r.owner_user_id=$1
+       GROUP BY r.id
+       ORDER BY r.created_at`,
+      [req.userId],
+    );
+    const availableRestaurants = await pool.query(
+      `SELECT r.id, r.name, r.description, r.city, r.logo_url AS "logoUrl", r.banner_url AS "bannerUrl",
+              r.cuisine_categories AS "cuisineCategories", r.status,
+              COUNT(i.id)::int AS "menuItemCount"
+       FROM restaurants r
+       LEFT JOIN menu_items i ON i.restaurant_id=r.id
+       WHERE r.owner_user_id IS NULL
+       GROUP BY r.id
+       ORDER BY r.name`,
+    );
+    return res.json({ restaurants: restaurants.rows, availableRestaurants: availableRestaurants.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.get('/owner/restaurant', auth, async (req, res, next) => {
   try {
+    const { restaurantId } = restaurantIdQuerySchema.parse(req.query);
     const restaurant = (
       await pool.query(
         `SELECT id, name, description, phone, address, city,
                 logo_url AS "logoUrl", banner_url AS "bannerUrl", business_hours AS "businessHours",
                 cuisine_categories AS "cuisineCategories", delivery_radius_km::float AS "deliveryRadiusKm",
                 minimum_order_cents AS "minimumOrderCents", status, created_at AS "createdAt", updated_at AS "updatedAt"
-         FROM restaurants WHERE owner_user_id=$1`,
-        [req.userId],
+         FROM restaurants WHERE owner_user_id=$1 AND ($2::uuid IS NULL OR id=$2)`,
+        [req.userId, restaurantId || null],
       )
     ).rows[0];
     return res.json({ restaurant: restaurant || null });
@@ -456,8 +736,6 @@ router.post('/owner/restaurant', auth, async (req, res, next) => {
   try {
     const body = restaurantProfileSchema.parse(req.body);
     const restaurant = await tx(async (client) => {
-      const existing = await client.query('SELECT id FROM restaurants WHERE owner_user_id=$1', [req.userId]);
-      if (existing.rowCount) return undefined;
       await client.query("UPDATE users SET role='RESTAURANT', updated_at=now() WHERE id=$1", [req.userId]);
       return (
         await client.query(
@@ -470,7 +748,6 @@ router.post('/owner/restaurant', auth, async (req, res, next) => {
         )
       ).rows[0];
     });
-    if (!restaurant) return res.status(409).json({ error: 'You already manage a restaurant' });
     return res.status(201).json({ restaurant });
   } catch (error) {
     next(error);
@@ -479,6 +756,7 @@ router.post('/owner/restaurant', auth, async (req, res, next) => {
 
 router.put('/owner/restaurant', auth, async (req, res, next) => {
   try {
+    const { restaurantId } = restaurantIdQuerySchema.parse(req.query);
     const body = restaurantProfileSchema.parse(req.body);
     const restaurant = (
       await pool.query(
@@ -486,11 +764,11 @@ router.put('/owner/restaurant', auth, async (req, res, next) => {
          SET name=$2, description=$3, phone=$4, address=$5, city=$6, logo_url=$7, banner_url=$8,
              business_hours=$9, cuisine_categories=$10, cuisine=$11, delivery_radius_km=$12,
              minimum_order_cents=$13, status=$14, updated_at=now()
-         WHERE owner_user_id=$1
+         WHERE owner_user_id=$1 AND ($15::uuid IS NULL OR id=$15)
          RETURNING id, name, description, phone, address, city, logo_url AS "logoUrl", banner_url AS "bannerUrl",
                    business_hours AS "businessHours", cuisine_categories AS "cuisineCategories", delivery_radius_km::float AS "deliveryRadiusKm",
                    minimum_order_cents AS "minimumOrderCents", status, created_at AS "createdAt", updated_at AS "updatedAt"`,
-        [req.userId, body.name, body.description || null, body.phone, body.address, body.city, body.logoUrl || null, body.bannerUrl || null, JSON.stringify(body.businessHours), body.cuisineCategories, body.cuisineCategories[0], body.deliveryRadiusKm, body.minimumOrderCents, body.status],
+        [req.userId, body.name, body.description || null, body.phone, body.address, body.city, body.logoUrl || null, body.bannerUrl || null, JSON.stringify(body.businessHours), body.cuisineCategories, body.cuisineCategories[0], body.deliveryRadiusKm, body.minimumOrderCents, body.status, restaurantId || null],
       )
     ).rows[0];
     if (!restaurant) return res.status(404).json({ error: 'Restaurant profile not found' });
@@ -500,9 +778,32 @@ router.put('/owner/restaurant', auth, async (req, res, next) => {
   }
 });
 
+router.post('/owner/restaurant/:id/claim', auth, async (req, res, next) => {
+  try {
+    const restaurantId = z.string().uuid().parse(req.params.id);
+    const restaurant = (
+      await pool.query(
+        `UPDATE restaurants
+         SET owner_user_id=$2, updated_at=now()
+         WHERE id=$1 AND owner_user_id IS NULL
+         RETURNING id, name, description, phone, address, city, logo_url AS "logoUrl", banner_url AS "bannerUrl",
+                   business_hours AS "businessHours", cuisine_categories AS "cuisineCategories",
+                   delivery_radius_km::float AS "deliveryRadiusKm", minimum_order_cents AS "minimumOrderCents",
+                   status, created_at AS "createdAt", updated_at AS "updatedAt"`,
+        [restaurantId, req.userId],
+      )
+    ).rows[0];
+    if (!restaurant) return res.status(409).json({ error: 'This restaurant is already managed or no longer available.' });
+    await pool.query("UPDATE users SET role='RESTAURANT', updated_at=now() WHERE id=$1", [req.userId]);
+    return res.json({ restaurant });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.get('/owner/menu', auth, async (req, res, next) => {
   try {
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Create your restaurant profile before managing a menu' });
     const [categoryResult, itemResult, variationResult, variationOptionResult, addOnGroupResult, addOnResult, discountResult] = await Promise.all([
       pool.query(`SELECT id, name, description, display_order AS "displayOrder", is_available AS "isAvailable" FROM menu_categories WHERE restaurant_id=$1 ORDER BY display_order, created_at`, [restaurantId]),
@@ -534,7 +835,7 @@ router.get('/owner/menu', auth, async (req, res, next) => {
 router.post('/owner/menu/categories', auth, async (req, res, next) => {
   try {
     const body = menuCategorySchema.parse(req.body);
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const category = (
       await pool.query(
@@ -553,7 +854,7 @@ router.post('/owner/menu/categories', auth, async (req, res, next) => {
 router.put('/owner/menu/categories/:id', auth, async (req, res, next) => {
   try {
     const body = menuCategorySchema.parse(req.body);
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const category = (
       await pool.query(
@@ -572,7 +873,7 @@ router.put('/owner/menu/categories/:id', auth, async (req, res, next) => {
 
 router.delete('/owner/menu/categories/:id', auth, async (req, res, next) => {
   try {
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const category = (await pool.query('SELECT id FROM menu_categories WHERE id=$1 AND restaurant_id=$2', [req.params.id, restaurantId])).rows[0];
     if (!category) return res.status(404).json({ error: 'Menu category not found' });
@@ -588,7 +889,7 @@ router.delete('/owner/menu/categories/:id', auth, async (req, res, next) => {
 router.post('/owner/menu/items', auth, async (req, res, next) => {
   try {
     const body = menuItemSchema.parse(req.body);
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const item = await tx(async (client) => {
       const category = await client.query('SELECT id FROM menu_categories WHERE id=$1 AND restaurant_id=$2', [body.categoryId, restaurantId]);
@@ -613,7 +914,7 @@ router.post('/owner/menu/items', auth, async (req, res, next) => {
 router.put('/owner/menu/items/:id', auth, async (req, res, next) => {
   try {
     const body = menuItemSchema.parse(req.body);
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const item = await tx(async (client) => {
       const category = await client.query('SELECT id FROM menu_categories WHERE id=$1 AND restaurant_id=$2', [body.categoryId, restaurantId]);
@@ -642,7 +943,7 @@ router.put('/owner/menu/items/:id', auth, async (req, res, next) => {
 
 router.delete('/owner/menu/items/:id', auth, async (req, res, next) => {
   try {
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const deleted = await pool.query('DELETE FROM menu_items WHERE id=$1 AND restaurant_id=$2 RETURNING id', [req.params.id, restaurantId]);
     if (!deleted.rowCount) return res.status(404).json({ error: 'Menu item not found' });
@@ -678,7 +979,13 @@ router.post('/addresses', auth, async (req, res, next) => {
         postalCode: z.string().min(3),
         country: z.string().default('Malaysia'),
         isDefault: z.boolean().default(false),
+        latitude: z.number().finite().min(-90).max(90).optional(),
+        longitude: z.number().finite().min(-180).max(180).optional(),
       })
+      .refine(
+        ({ latitude, longitude }) => (latitude === undefined) === (longitude === undefined),
+        { message: 'Latitude and longitude must be provided together.' },
+      )
       .parse(req.body);
     const address = await tx(async (client) => {
       if (body.isDefault) {
@@ -686,8 +993,8 @@ router.post('/addresses', auth, async (req, res, next) => {
       }
       return (
         await client.query(
-          `INSERT INTO addresses(user_id, label, recipient_name, phone, line1, line2, city, state, postal_code, country, is_default)
-           VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+          `INSERT INTO addresses(user_id, label, recipient_name, phone, line1, line2, city, state, postal_code, country, is_default, latitude, longitude)
+           VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
           [
             req.userId,
             body.label,
@@ -700,6 +1007,8 @@ router.post('/addresses', auth, async (req, res, next) => {
             body.postalCode,
             body.country,
             body.isDefault,
+            body.latitude ?? null,
+            body.longitude ?? null,
           ],
         )
       ).rows[0];
@@ -864,6 +1173,7 @@ router.delete('/favorites/:restaurantId', auth, async (req, res, next) => {
 
 router.get('/orders', auth, async (req, res, next) => {
   try {
+    await expireStalePendingOrders();
     const orders = await pool.query(
       `SELECT o.id, o.status, o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
               o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.delivery_address AS "deliveryAddress", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
@@ -883,6 +1193,7 @@ router.get('/orders', auth, async (req, res, next) => {
 
 router.get('/orders/:id', auth, async (req, res, next) => {
   try {
+    await expireStalePendingOrders();
     const orderId = z.string().uuid().safeParse(req.params.id);
     if (!orderId.success) return res.status(400).json({ error: 'Invalid order id' });
     const order = (
@@ -1025,8 +1336,10 @@ router.post('/orders', auth, async (req, res, next) => {
         );
       }
       await addOrderStatusEvent(client, created.id, 'PENDING', req.userId!);
-      return created;
+      const notificationId = await queueOrderNotification(client, created.id, 'ORDER_PLACED', req.userId);
+      return { ...created, notificationId };
     });
+    if (order.notificationId) void dispatchNotificationEmail(order.notificationId);
     return res.status(201).json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(400).json({ error: error.message });
@@ -1036,11 +1349,13 @@ router.post('/orders', auth, async (req, res, next) => {
 
 router.get('/owner/orders', auth, async (req, res, next) => {
   try {
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    await expireStalePendingOrders();
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const orders = await pool.query(
       `SELECT o.id, o.status, o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
-              o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
+              o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.delivery_address AS "deliveryAddress",
+              o.created_at AS "createdAt", o.updated_at AS "updatedAt",
               customer.full_name AS "customerName", customer.phone AS "customerPhone",
               COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity, 'lineTotalCents', oi.line_total_cents) ORDER BY oi.created_at)
                         FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items
@@ -1059,7 +1374,7 @@ router.get('/owner/orders', auth, async (req, res, next) => {
 router.patch('/owner/orders/:id', auth, async (req, res, next) => {
   try {
     const body = restaurantOrderActionSchema.parse(req.body);
-    const restaurantId = await ownedRestaurantId(req.userId!);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const transition = {
       ACCEPT: { from: 'PENDING', to: 'CONFIRMED' },
@@ -1069,8 +1384,8 @@ router.patch('/owner/orders/:id', auth, async (req, res, next) => {
     }[body.action];
     const order = await tx(async (client) => {
       const current = (
-        await client.query<{ id: string; status: string }>(
-          'SELECT id, status FROM orders WHERE id=$1 AND restaurant_id=$2 FOR UPDATE',
+        await client.query<{ id: string; user_id: string; status: string }>(
+          'SELECT id, user_id, status FROM orders WHERE id=$1 AND restaurant_id=$2 FOR UPDATE',
           [req.params.id, restaurantId],
         )
       ).rows[0];
@@ -1084,9 +1399,13 @@ router.patch('/owner/orders/:id', auth, async (req, res, next) => {
         )
       ).rows[0];
       await addOrderStatusEvent(client, current.id, transition.to, req.userId!, body.note);
-      return updated;
+      const notificationId = transition.to === 'CONFIRMED'
+        ? await queueOrderNotification(client, current.id, 'ORDER_ACCEPTED', req.userId)
+        : undefined;
+      return { ...updated, notificationId };
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.notificationId) void dispatchNotificationEmail(order.notificationId);
     return res.json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
@@ -1157,9 +1476,11 @@ router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
         )
       ).rows[0];
       await addOrderStatusEvent(client, current.id, 'PICKED_UP', req.userId!);
-      return updated;
+      const notificationId = await queueOrderNotification(client, current.id, 'RIDER_ASSIGNED', req.userId);
+      return { ...updated, notificationId };
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.notificationId) void dispatchNotificationEmail(order.notificationId);
     return res.json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
@@ -1198,9 +1519,11 @@ router.post('/rider/orders/:id/deliver', auth, async (req, res, next) => {
          FROM earned WHERE u.id=earned.user_id`,
         [current.user_id, Math.floor(Number(current.total_cents) / 100), current.id],
       );
-      return updated;
+      const notificationId = await queueOrderNotification(client, current.id, 'DELIVERED', req.userId);
+      return { ...updated, notificationId };
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.notificationId) void dispatchNotificationEmail(order.notificationId);
     return res.json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });

@@ -10,6 +10,7 @@ import {
   ReviewsPanel,
 } from './account';
 import { api } from './api';
+import { NotificationsPanel } from './notifications';
 import './styles.css';
 
 type ApiUser = {
@@ -29,6 +30,14 @@ type AuthResponse = {
   accessToken: string;
   refreshToken: string;
 };
+
+type AccountRole = 'CUSTOMER' | 'RESTAURANT' | 'RIDER';
+
+const accountRoles: Array<{ value: AccountRole; label: string; description: string }> = [
+  { value: 'CUSTOMER', label: 'Customer', description: 'Order meals' },
+  { value: 'RIDER', label: 'Rider', description: 'Manage deliveries' },
+  { value: 'RESTAURANT', label: 'Restaurant owner', description: 'Manage your business' },
+];
 
 function readPath() {
   const path = window.location.pathname.replace(/\/+$/, '');
@@ -133,7 +142,7 @@ function Auth({
 }) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [form, setForm] = useState({ email: '', password: '', fullName: '' });
-  const [accountRole, setAccountRole] = useState<'CUSTOMER' | 'RESTAURANT' | 'RIDER'>('CUSTOMER');
+  const [accountRole, setAccountRole] = useState<AccountRole>('CUSTOMER');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [registeredEmail, setRegisteredEmail] = useState('');
@@ -145,9 +154,12 @@ function Auth({
     setSubmitting(true);
 
     try {
+      const payload = mode === 'login'
+        ? { email: form.email, password: form.password, role: accountRole }
+        : { ...form, role: accountRole };
       const response = await api<AuthResponse | { message: string }>(`/auth/${mode}`, {
         method: 'POST',
-        body: JSON.stringify({ ...form, ...(mode === 'register' ? { role: accountRole } : {}) }),
+        body: JSON.stringify(payload),
       });
 
       if (mode === 'login') {
@@ -165,6 +177,8 @@ function Auth({
     }
   }
 
+  const selectedRole = accountRoles.find((role) => role.value === accountRole) || accountRoles[0];
+
   if (registeredEmail) {
     return (
       <AuthLayout>
@@ -174,7 +188,7 @@ function Auth({
         <h1 className="mt-5 text-3xl font-black text-ink">Verify your email</h1>
         <p className="mt-3 text-slate-600">
           We sent a verification link to <strong className="text-ink">{registeredEmail}</strong>. Open it to
-          confirm your customer account.
+          confirm your {selectedRole.label.toLowerCase()} account.
         </p>
         <ResendStatus resend={resend} />
         <button
@@ -194,34 +208,29 @@ function Auth({
   return (
     <AuthLayout>
       <h1 className="mt-8 text-3xl font-black text-ink">
-        {mode === 'login' ? 'Welcome back' : 'Create your account'}
+        {mode === 'login' ? `Welcome back, ${selectedRole.label}` : `Create your ${selectedRole.label.toLowerCase()} account`}
       </h1>
-      <p className="mb-7 mt-2 text-slate-500">Your favourite meals, one tap away.</p>
+      <p className="mb-7 mt-2 text-slate-500">
+        {mode === 'login'
+          ? `Sign in to your ${selectedRole.label.toLowerCase()} workspace.`
+          : selectedRole.value === 'CUSTOMER'
+            ? 'Your favourite meals, one tap away.'
+            : selectedRole.value === 'RIDER'
+              ? 'Stay on top of every pickup and delivery.'
+              : 'Keep your menu and orders running smoothly.'}
+      </p>
       <form onSubmit={submit}>
         {mode === 'register' && (
-          <>
-            <input
-              className="field"
-              autoComplete="name"
-              placeholder="Full name"
-              required
-              value={form.fullName}
-              onChange={(event) => setForm({ ...form, fullName: event.target.value })}
-            />
-            <div className="mb-5 grid grid-cols-3 gap-2 rounded-xl bg-cream p-1">
-              {(['CUSTOMER', 'RESTAURANT', 'RIDER'] as const).map((role) => (
-                <button
-                  key={role}
-                  type="button"
-                  onClick={() => setAccountRole(role)}
-                  className={`rounded-lg px-3 py-2 text-sm font-bold transition ${accountRole === role ? 'bg-white text-brand shadow-sm' : 'text-slate-500'}`}
-                >
-                  {role === 'CUSTOMER' ? 'Customer' : role === 'RESTAURANT' ? 'Restaurant owner' : 'Rider'}
-                </button>
-              ))}
-            </div>
-          </>
+          <input
+            className="field"
+            autoComplete="name"
+            placeholder="Full name"
+            required
+            value={form.fullName}
+            onChange={(event) => setForm({ ...form, fullName: event.target.value })}
+          />
         )}
+        <RoleSelector mode={mode} value={accountRole} onChange={setAccountRole} />
         <input
           className="field"
           type="email"
@@ -255,7 +264,7 @@ function Auth({
           className="w-full rounded-xl bg-brand py-3 font-bold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60"
           disabled={submitting}
         >
-          {submitting ? 'Please wait…' : mode === 'login' ? 'Sign in' : 'Create account'}
+          {submitting ? 'Please wait…' : mode === 'login' ? `Sign in as ${selectedRole.label}` : 'Create account'}
         </button>
       </form>
       <button
@@ -269,6 +278,33 @@ function Auth({
         {mode === 'login' ? 'New here? Create an account' : 'Already registered? Sign in'}
       </button>
     </AuthLayout>
+  );
+}
+
+function RoleSelector({ mode, value, onChange }: { mode: 'login' | 'register'; value: AccountRole; onChange: (role: AccountRole) => void }) {
+  return (
+    <fieldset className="mb-5">
+      <legend className="mb-2 text-sm font-bold text-slate-700">
+        {mode === 'login' ? 'Sign in to your workspace' : 'I want to join as'}
+      </legend>
+      <div className="grid gap-2 sm:grid-cols-3">
+        {accountRoles.map((role) => {
+          const selected = value === role.value;
+          return (
+            <button
+              key={role.value}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => onChange(role.value)}
+              className={`min-h-16 rounded-xl border px-3 py-2 text-left transition ${selected ? 'border-brand bg-sage text-brand shadow-sm' : 'border-slate-200 bg-white text-slate-600 hover:border-brand hover:bg-cream'}`}
+            >
+              <span className="block text-sm font-bold">{role.label}</span>
+              <span className={`mt-0.5 block text-xs ${selected ? 'text-brand/80' : 'text-slate-400'}`}>{role.description}</span>
+            </button>
+          );
+        })}
+      </div>
+    </fieldset>
   );
 }
 
@@ -577,6 +613,11 @@ type RestaurantForm = Omit<RestaurantProfile, 'id' | 'description' | 'logoUrl' |
   bannerUrl: string | null;
 };
 
+type RestaurantSummary = Pick<RestaurantProfile, 'id' | 'name' | 'description' | 'city' | 'logoUrl' | 'bannerUrl' | 'status'> & {
+  cuisineCategories?: string[];
+  menuItemCount: number;
+};
+
 const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 function emptyRestaurantForm(): RestaurantForm {
@@ -591,27 +632,436 @@ function profileToForm(profile: RestaurantProfile): RestaurantForm {
   return { ...profile, description: profile.description || '', logoUrl: profile.logoUrl || null, bannerUrl: profile.bannerUrl || null };
 }
 
-function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOut: () => void }) {
-  const [restaurant, setRestaurant] = useState<RestaurantProfile | null>(null);
-  const [form, setForm] = useState<RestaurantForm>(emptyRestaurantForm);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState('');
+function ownerPath(path: string, restaurantId?: string | null) {
+  if (!restaurantId) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}restaurantId=${encodeURIComponent(restaurantId)}`;
+}
+
+type DeliveryAddress = {
+  label?: string;
+  recipientName?: string;
+  phone?: string;
+  line1?: string;
+  line2?: string | null;
+  city?: string;
+  state?: string | null;
+  postalCode?: string;
+  country?: string;
+};
+
+type RiderOrder = {
+  id: string;
+  status?: string;
+  totalCents: number;
+  deliveryAddress: DeliveryAddress | null;
+  createdAt: string;
+  restaurantName: string;
+  restaurantAddress: string | null;
+  customerName: string;
+  customerPhone: string | null;
+  items: Array<{ itemName: string; quantity: number }>;
+};
+
+type RestaurantOrder = {
+  id: string;
+  status: string;
+  totalCents: number;
+  subtotalCents: number;
+  discountCents: number;
+  couponCode: string | null;
+  deliveryAddress: DeliveryAddress | null;
+  createdAt: string;
+  updatedAt: string;
+  customerName: string;
+  customerPhone: string | null;
+  items: Array<{ itemName: string; quantity: number; lineTotalCents: number }>;
+};
+
+function formatMoney(cents: number) {
+  return new Intl.NumberFormat('ms-MY', { style: 'currency', currency: 'MYR' }).format(cents / 100);
+}
+
+function formatDeliveryAddress(address: DeliveryAddress | null) {
+  if (!address) return 'Delivery address not provided';
+  return [address.line1, address.line2, address.city, address.state, address.postalCode, address.country]
+    .filter(Boolean)
+    .join(', ');
+}
+
+function RiderDashboard({ user, onSignOut }: { user: CustomerUser; onSignOut: () => void }) {
+  const [available, setAvailable] = useState<RiderOrder[] | null>(null);
+  const [active, setActive] = useState<RiderOrder[] | null>(null);
   const [error, setError] = useState('');
-  const [workspace, setWorkspace] = useState<'profile' | 'menu'>('profile');
+  const [notice, setNotice] = useState('');
+  const [busyId, setBusyId] = useState('');
+
+  async function loadOrders() {
+    const [availableResponse, activeResponse] = await Promise.all([
+      api<{ orders: RiderOrder[] }>('/rider/orders/available'),
+      api<{ orders: RiderOrder[] }>('/rider/orders/active'),
+    ]);
+    setAvailable(availableResponse.orders);
+    setActive(activeResponse.orders);
+  }
+
+  useEffect(() => {
+    loadOrders().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to load rider orders.'));
+  }, []);
+
+  async function act(path: string, successMessage: string) {
+    setError('');
+    setNotice('');
+    setBusyId(path);
+    try {
+      await api(path, { method: 'POST' });
+      await loadOrders();
+      setNotice(successMessage);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to update this order.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  const hasActiveDelivery = Boolean(active?.length);
+
+  return (
+    <div className="min-h-screen bg-[#f6f7f4] text-ink">
+      <header className="border-b border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4 sm:px-8">
+          <Brand />
+          <div className="flex items-center gap-4">
+            <span className="hidden text-sm text-slate-500 sm:block">{user.fullName}</span>
+            <button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold transition hover:bg-sage" onClick={onSignOut}>Sign out</button>
+          </div>
+        </div>
+      </header>
+      <main className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-10">
+        <p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Rider workspace</p>
+        <h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Deliveries</h1>
+        <p className="mt-2 max-w-xl text-slate-500">Pick up ready orders, then confirm delivery. Complete your current drop-off before taking another pickup.</p>
+        {error && <p className="mt-5 rounded-2xl bg-red-50 p-4 text-sm font-medium text-red-700">{error}</p>}
+        {notice && <p className="mt-5 rounded-2xl bg-emerald-50 p-4 text-sm font-medium text-emerald-800">{notice}</p>}
+
+        <section className="mt-8">
+          <h2 className="text-xl font-black">Active delivery</h2>
+          {!active ? <p className="mt-4 text-slate-500">Loading…</p> : active.length === 0 ? (
+            <p className="mt-4 rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-8 text-slate-500">No order in progress. Choose a ready order below.</p>
+          ) : active.map((order) => (
+            <RiderOrderCard
+              key={order.id}
+              order={order}
+              actionLabel={busyId.includes(order.id) ? 'Marking delivered…' : 'Mark delivered'}
+              actionDisabled={Boolean(busyId)}
+              onAction={() => void act(`/rider/orders/${order.id}/deliver`, `Order ${order.id.slice(0, 8).toUpperCase()} delivered.`)}
+            />
+          ))}
+        </section>
+
+        <section className="mt-10">
+          <h2 className="text-xl font-black">Ready for pickup</h2>
+          {!available ? <p className="mt-4 text-slate-500">Loading…</p> : available.length === 0 ? (
+            <p className="mt-4 rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-8 text-slate-500">No ready orders right now. Refresh after a restaurant marks an order ready.</p>
+          ) : available.map((order) => (
+            <RiderOrderCard
+              key={order.id}
+              order={order}
+              actionLabel={busyId.includes(order.id) ? 'Picking up…' : hasActiveDelivery ? 'Finish current delivery first' : 'Pick up'}
+              actionDisabled={Boolean(busyId) || hasActiveDelivery}
+              onAction={() => void act(`/rider/orders/${order.id}/pickup`, `Order ${order.id.slice(0, 8).toUpperCase()} picked up.`)}
+            />
+          ))}
+        </section>
+      </main>
+    </div>
+  );
+}
+
+function RiderOrderCard({
+  order,
+  actionLabel,
+  actionDisabled,
+  onAction,
+}: {
+  order: RiderOrder;
+  actionLabel: string;
+  actionDisabled: boolean;
+  onAction: () => void;
+}) {
+  return (
+    <article className="mt-4 rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200 sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">{order.restaurantName}</p>
+          <h3 className="mt-1 text-lg font-black">Order {order.id.slice(0, 8).toUpperCase()}</h3>
+          <p className="mt-1 text-sm text-slate-500">{order.restaurantAddress || 'Restaurant address not published'}</p>
+        </div>
+        <p className="text-lg font-black text-brand">{formatMoney(order.totalCents)}</p>
+      </div>
+      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+        <p className="text-sm text-slate-600"><span className="font-bold text-ink">Customer.</span> {order.customerName}{order.customerPhone ? ` · ${order.customerPhone}` : ''}</p>
+        <p className="text-sm text-slate-600"><span className="font-bold text-ink">Deliver to.</span> {order.deliveryAddress?.recipientName ? `${order.deliveryAddress.recipientName} · ` : ''}{formatDeliveryAddress(order.deliveryAddress)}</p>
+      </div>
+      <ul className="mt-4 space-y-1 text-sm text-slate-600">
+        {(order.items || []).map((item, index) => (
+          <li key={`${order.id}-${item.itemName}-${index}`}>{item.quantity} × {item.itemName}</li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        className="mt-5 w-full rounded-xl bg-brand px-4 py-3 font-bold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+        disabled={actionDisabled}
+        onClick={onAction}
+      >
+        {actionLabel}
+      </button>
+    </article>
+  );
+}
+
+const ownerOrderStatusStyles: Record<string, string> = {
+  PENDING: 'bg-amber-100 text-amber-800',
+  CONFIRMED: 'bg-sky-100 text-sky-800',
+  PREPARING: 'bg-indigo-100 text-indigo-800',
+  READY: 'bg-emerald-100 text-emerald-800',
+  PICKED_UP: 'bg-slate-100 text-slate-700',
+  DELIVERED: 'bg-slate-100 text-slate-700',
+  CANCELLED: 'bg-red-100 text-red-800',
+};
+
+const ownerOrderActions: Record<string, Array<{ action: 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY'; label: string }>> = {
+  PENDING: [
+    { action: 'ACCEPT', label: 'Accept order' },
+    { action: 'REJECT', label: 'Reject' },
+  ],
+  CONFIRMED: [{ action: 'PREPARE', label: 'Start preparing' }],
+  PREPARING: [{ action: 'READY', label: 'Mark ready for pickup' }],
+};
+
+function formatOrderDate(value: string) {
+  return new Date(value).toLocaleString('en-MY', {
+    day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit',
+  });
+}
+
+function RestaurantOrders({ restaurantId }: { restaurantId: string }) {
+  const [orders, setOrders] = useState<RestaurantOrder[] | null>(null);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busyId, setBusyId] = useState('');
+
+  async function loadOrders() {
+    const response = await api<{ orders: RestaurantOrder[] }>(ownerPath('/owner/orders', restaurantId));
+    setOrders(response.orders);
+  }
 
   useEffect(() => {
     let active = true;
-    api<{ restaurant: RestaurantProfile | null }>('/owner/restaurant')
-      .then(({ restaurant: existing }) => {
-        if (!active) return;
-        setRestaurant(existing);
-        if (existing) setForm(profileToForm(existing));
-      })
-      .catch(() => active && setError('We could not load your restaurant profile.'))
+    loadOrders().catch((requestError) => active && setError(requestError instanceof Error ? requestError.message : 'Unable to load orders.'));
+    const interval = window.setInterval(() => {
+      loadOrders().catch(() => undefined);
+    }, 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [restaurantId]);
+
+  async function updateOrder(order: RestaurantOrder, action: 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY') {
+    setError('');
+    setNotice('');
+    setBusyId(`${order.id}:${action}`);
+    try {
+      await api(ownerPath(`/owner/orders/${order.id}`, restaurantId), {
+        method: 'PATCH',
+        body: JSON.stringify({ action }),
+      });
+      await loadOrders();
+      setNotice(action === 'REJECT' ? 'Order rejected.' : 'Order status updated.');
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to update this order.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  const pendingCount = orders?.filter((order) => order.status === 'PENDING').length || 0;
+  const activeCount = orders?.filter((order) => ['CONFIRMED', 'PREPARING'].includes(order.status)).length || 0;
+  const readyCount = orders?.filter((order) => order.status === 'READY').length || 0;
+
+  return (
+    <div>
+      <div className="mb-6 grid gap-4 sm:grid-cols-3">
+        <OrderStat label="Pending" value={String(pendingCount)} note="Needs your decision" tone="amber" />
+        <OrderStat label="In kitchen" value={String(activeCount)} note="Accepted or preparing" tone="blue" />
+        <OrderStat label="Ready for pickup" value={String(readyCount)} note="Waiting for a rider" tone="green" />
+      </div>
+      <div className="mb-6 flex flex-col justify-between gap-4 rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200 sm:flex-row sm:items-center sm:p-6">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Kitchen queue</p>
+          <h2 className="mt-1 text-xl font-black">Orders for this restaurant</h2>
+          <p className="mt-1 text-sm text-slate-500">New orders refresh automatically every 15 seconds.</p>
+        </div>
+        <button
+          type="button"
+          className="rounded-xl border border-sage px-4 py-2.5 text-sm font-bold text-brand transition hover:bg-sage disabled:opacity-60"
+          disabled={Boolean(busyId)}
+          onClick={() => {
+            setError('');
+            void loadOrders().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to refresh orders.'));
+          }}
+        >
+          Refresh orders
+        </button>
+      </div>
+      {error && <p className="mb-5 rounded-2xl bg-red-50 p-4 text-sm font-medium text-red-700">{error}</p>}
+      {notice && <p className="mb-5 rounded-2xl bg-emerald-50 p-4 text-sm font-medium text-emerald-800">{notice}</p>}
+      {!orders ? <p className="text-slate-500">Loading orders…</p> : orders.length === 0 ? (
+        <p className="rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-10 text-center text-slate-500">No orders for this restaurant yet. New customer orders will appear here.</p>
+      ) : (
+        <div className="grid gap-4">
+          {orders.map((order) => <RestaurantOrderCard key={order.id} order={order} busyId={busyId} onAction={updateOrder} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OrderStat({ label, value, note, tone }: { label: string; value: string; note: string; tone: 'amber' | 'blue' | 'green' }) {
+  const styles = {
+    amber: 'bg-amber-50 text-amber-800',
+    blue: 'bg-sky-50 text-sky-800',
+    green: 'bg-emerald-50 text-emerald-800',
+  };
+  return <div className={`rounded-2xl p-5 ${styles[tone]}`}><p className="text-xs font-bold uppercase tracking-[.16em]">{label}</p><p className="mt-2 text-3xl font-black">{value}</p><p className="mt-1 text-sm opacity-80">{note}</p></div>;
+}
+
+function RestaurantOrderCard({
+  order,
+  busyId,
+  onAction,
+}: {
+  order: RestaurantOrder;
+  busyId: string;
+  onAction: (order: RestaurantOrder, action: 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY') => void;
+}) {
+  const actions = ownerOrderActions[order.status] || [];
+  return (
+    <article className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200 sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Order {order.id.slice(0, 8).toUpperCase()}</p>
+          <p className="mt-1 text-sm text-slate-500">{formatOrderDate(order.createdAt)}</p>
+        </div>
+        <div className="flex items-center gap-3">
+          <span className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wider ${ownerOrderStatusStyles[order.status] || 'bg-slate-100 text-slate-700'}`}>{order.status.replace('_', ' ')}</span>
+          <span className="text-lg font-black text-brand">{formatMoney(order.totalCents)}</span>
+        </div>
+      </div>
+      <div className="mt-5 grid gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2">
+        <p className="text-sm text-slate-600"><span className="font-bold text-ink">Customer.</span> {order.customerName}{order.customerPhone ? ` · ${order.customerPhone}` : ''}</p>
+        <p className="text-sm text-slate-600"><span className="font-bold text-ink">Deliver to.</span> {order.deliveryAddress?.recipientName ? `${order.deliveryAddress.recipientName} · ` : ''}{formatDeliveryAddress(order.deliveryAddress)}</p>
+      </div>
+      <ul className="mt-4 space-y-1 text-sm text-slate-600">
+        {order.items.map((item, index) => <li key={`${order.id}-${item.itemName}-${index}`} className="flex justify-between gap-4"><span>{item.quantity} × {item.itemName}</span><span className="font-semibold text-ink">{formatMoney(item.lineTotalCents)}</span></li>)}
+      </ul>
+      {actions.length > 0 && <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+        {actions.map(({ action, label }) => {
+          const actionBusy = busyId === `${order.id}:${action}`;
+          return <button
+            key={action}
+            type="button"
+            className={`rounded-xl px-4 py-3 font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${action === 'REJECT' ? 'border border-red-200 text-red-700 hover:bg-red-50' : 'bg-brand text-white hover:bg-emerald-800'}`}
+            disabled={Boolean(busyId)}
+            onClick={() => onAction(order, action)}
+          >
+            {actionBusy ? 'Updating…' : label}
+          </button>;
+        })}
+      </div>}
+    </article>
+  );
+}
+
+function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOut: () => void }) {
+  const [restaurant, setRestaurant] = useState<RestaurantProfile | null>(null);
+  const [restaurants, setRestaurants] = useState<RestaurantSummary[]>([]);
+  const [availableRestaurants, setAvailableRestaurants] = useState<RestaurantSummary[]>([]);
+  const [selectedRestaurantId, setSelectedRestaurantId] = useState<string | null>(() => localStorage.getItem('ownerRestaurantId'));
+  const [form, setForm] = useState<RestaurantForm>(emptyRestaurantForm);
+  const [loading, setLoading] = useState(true);
+  const [switching, setSwitching] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [workspace, setWorkspace] = useState<'profile' | 'menu' | 'orders'>('profile');
+
+  async function loadRestaurants(preferredId?: string | null) {
+    const listing = await api<{ restaurants: RestaurantSummary[]; availableRestaurants: RestaurantSummary[] }>('/owner/restaurants');
+    setRestaurants(listing.restaurants);
+    setAvailableRestaurants(listing.availableRestaurants);
+    const storedId = preferredId || localStorage.getItem('ownerRestaurantId');
+    const nextId = storedId && listing.restaurants.some((item) => item.id === storedId)
+      ? storedId
+      : listing.restaurants[0]?.id || null;
+    setSelectedRestaurantId(nextId);
+    if (!nextId) {
+      localStorage.removeItem('ownerRestaurantId');
+      setRestaurant(null);
+      setForm(emptyRestaurantForm());
+      setCreating(true);
+      return;
+    }
+    localStorage.setItem('ownerRestaurantId', nextId);
+    const response = await api<{ restaurant: RestaurantProfile }>(ownerPath('/owner/restaurant', nextId));
+    setRestaurant(response.restaurant);
+    setForm(profileToForm(response.restaurant));
+    setCreating(false);
+  }
+
+  useEffect(() => {
+    let active = true;
+    loadRestaurants()
+      .catch(() => active && setError('We could not load your restaurant workspace.'))
       .finally(() => active && setLoading(false));
     return () => { active = false; };
   }, []);
+
+  async function selectRestaurant(id: string) {
+    setSwitching(true); setError(''); setNotice(''); setWorkspace('profile');
+    try {
+      localStorage.setItem('ownerRestaurantId', id);
+      setSelectedRestaurantId(id);
+      const response = await api<{ restaurant: RestaurantProfile }>(ownerPath('/owner/restaurant', id));
+      setRestaurant(response.restaurant);
+      setForm(profileToForm(response.restaurant));
+      setCreating(false);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to switch restaurants.');
+    } finally { setSwitching(false); }
+  }
+
+  function startCreating() {
+    localStorage.removeItem('ownerRestaurantId');
+    setSelectedRestaurantId(null);
+    setRestaurant(null);
+    setForm(emptyRestaurantForm());
+    setCreating(true);
+    setWorkspace('profile');
+    setNotice(''); setError('');
+  }
+
+  async function claimRestaurant(id: string) {
+    setSwitching(true); setError('');
+    try {
+      const response = await api<{ restaurant: RestaurantProfile }>(`/owner/restaurant/${id}/claim`, { method: 'POST' });
+      await loadRestaurants(response.restaurant.id);
+      setNotice(`You are now managing ${response.restaurant.name}.`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to claim this restaurant.');
+    } finally { setSwitching(false); }
+  }
 
   function updateHour(day: string, key: keyof BusinessDay, value: string | boolean) {
     setForm((current) => ({
@@ -637,11 +1087,12 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
     setSaving(true); setError(''); setNotice('');
     const payload = { ...form, cuisineCategories: form.cuisineCategories.map((item) => item.trim()).filter(Boolean) };
     try {
-      const response = await api<{ restaurant: RestaurantProfile }>('/owner/restaurant', {
+      const response = await api<{ restaurant: RestaurantProfile }>(ownerPath('/owner/restaurant', restaurant?.id), {
         method: restaurant ? 'PUT' : 'POST', body: JSON.stringify(payload),
       });
       setRestaurant(response.restaurant);
       setForm(profileToForm(response.restaurant));
+      if (!restaurant) await loadRestaurants(response.restaurant.id);
       setNotice(restaurant ? 'Restaurant settings saved.' : 'Your restaurant is now ready to manage.');
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to save the restaurant.');
@@ -663,20 +1114,52 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
         </div>
       </header>
       <main className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-10">
+        <section className="mb-8 rounded-3xl bg-ink p-5 text-white shadow-sm sm:p-6">
+          <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-[.18em] text-emerald-200">Restaurant access</p>
+              <h2 className="mt-2 text-2xl font-black">Choose where you want to work</h2>
+              <p className="mt-1 max-w-2xl text-sm text-slate-300">Switch between restaurants you manage, claim an unassigned restaurant, or create a new storefront.</p>
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              {restaurants.length > 0 && <select
+                className="min-w-56 rounded-xl border border-white/15 bg-white px-4 py-3 text-sm font-bold text-ink outline-none"
+                value={creating ? '' : selectedRestaurantId || ''}
+                disabled={switching}
+                aria-label="Select restaurant"
+                onChange={(event) => event.target.value ? void selectRestaurant(event.target.value) : startCreating()}
+              >
+                <option value="">Create a new restaurant</option>
+                {restaurants.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.city}</option>)}
+              </select>}
+              <button type="button" className="rounded-xl bg-emerald-400 px-4 py-3 text-sm font-black text-ink transition hover:bg-emerald-300 disabled:opacity-60" disabled={switching} onClick={startCreating}>+ New restaurant</button>
+            </div>
+          </div>
+          {availableRestaurants.length > 0 && <div className="mt-5 border-t border-white/10 pt-5">
+            <p className="text-sm font-bold text-emerald-100">Existing restaurants available to claim</p>
+            <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {availableRestaurants.map((item) => <div key={item.id} className="flex items-center gap-3 rounded-2xl bg-white/10 p-3">
+                <div className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-xl bg-white/10 text-lg font-black text-emerald-200">{item.logoUrl ? <img src={item.logoUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1).toUpperCase()}</div>
+                <div className="min-w-0 flex-1"><p className="truncate font-bold">{item.name}</p><p className="text-xs text-slate-300">{item.city} · {item.menuItemCount} menu item{item.menuItemCount === 1 ? '' : 's'}</p></div>
+                <button type="button" className="shrink-0 rounded-lg bg-white px-3 py-2 text-xs font-black text-ink hover:bg-emerald-100 disabled:opacity-60" disabled={switching} onClick={() => void claimRestaurant(item.id)}>Manage</button>
+              </div>)}
+            </div>
+          </div>}
+        </section>
         <div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
           <div>
             <p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Restaurant workspace</p>
-            <h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">{workspace === 'menu' ? 'Menu management' : restaurant ? 'Restaurant settings' : 'Set up your restaurant'}</h1>
-            <p className="mt-2 max-w-xl text-slate-500">{workspace === 'menu' ? 'Build a customer-ready menu with real prices, choices, availability, and scheduled promotions.' : 'Keep your storefront accurate so customers know exactly when and how to order.'}</p>
+            <h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">{workspace === 'orders' ? 'Order queue' : workspace === 'menu' ? 'Menu management' : restaurant ? 'Restaurant settings' : 'Set up your restaurant'}</h1>
+            <p className="mt-2 max-w-xl text-slate-500">{workspace === 'orders' ? 'Review new orders, move accepted meals through the kitchen, and prepare them for pickup.' : workspace === 'menu' ? 'Build a customer-ready menu with real prices, choices, availability, and scheduled promotions.' : 'Keep your storefront accurate so customers know exactly when and how to order.'}</p>
           </div>
           {restaurant && <span className={`w-fit rounded-full px-3 py-1.5 text-sm font-bold ${statusTone[form.status]}`}>{form.status === 'OPEN' ? '● Open for orders' : form.status === 'BUSY' ? '● Busy right now' : '● Closed'}</span>}
         </div>
 
         <nav className="mb-6 flex w-fit rounded-2xl bg-white p-1.5 shadow-sm ring-1 ring-slate-200" aria-label="Restaurant workspace">
-          {(['profile', 'menu'] as const).map((view) => <button key={view} type="button" onClick={() => setWorkspace(view)} className={`rounded-xl px-4 py-2.5 text-sm font-bold transition ${workspace === view ? 'bg-brand text-white shadow-sm' : 'text-slate-500 hover:text-ink'}`}>{view === 'profile' ? 'Restaurant profile' : 'Menu & pricing'}</button>)}
+          {(['profile', 'menu', 'orders'] as const).map((view) => <button key={view} type="button" onClick={() => setWorkspace(view)} className={`rounded-xl px-4 py-2.5 text-sm font-bold transition ${workspace === view ? 'bg-brand text-white shadow-sm' : 'text-slate-500 hover:text-ink'}`}>{view === 'profile' ? 'Restaurant profile' : view === 'menu' ? 'Menu & pricing' : 'Orders'}</button>)}
         </nav>
 
-        {workspace === 'profile' ? <form onSubmit={save} className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+        {workspace === 'orders' ? restaurant ? <RestaurantOrders restaurantId={restaurant.id} /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Manage a restaurant to view orders</p><p className="mt-2 text-slate-500">Claim an existing restaurant or complete your restaurant profile first.</p></div> : workspace === 'profile' ? <form onSubmit={save} className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="space-y-6">
             <section className="overflow-hidden rounded-3xl bg-white shadow-sm ring-1 ring-slate-200">
               <div className="relative h-44 bg-gradient-to-br from-brand via-emerald-700 to-teal-600">
@@ -744,10 +1227,10 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
               <SectionTitle eyebrow="Delivery" title="Order requirements" />
               <div className="mt-5 space-y-4">
                 <label className="block text-sm font-bold text-slate-700">Delivery radius
-                  <div className="relative mt-1"><input className="field !mb-0 pr-12" type="number" min="1" max="50" step="0.5" value={form.deliveryRadiusKm} onChange={(event) => setForm({ ...form, deliveryRadiusKm: Number(event.target.value) })} /><span className="absolute right-4 top-3 text-sm text-slate-500">km</span></div>
+                  <div className="relative mt-1"><input className="field !mb-0 !pr-12" type="number" min="1" max="50" step="0.5" value={form.deliveryRadiusKm} onChange={(event) => setForm({ ...form, deliveryRadiusKm: Number(event.target.value) })} /><span className="absolute right-4 top-3 text-sm text-slate-500">km</span></div>
                 </label>
                 <label className="block text-sm font-bold text-slate-700">Minimum order
-                  <div className="relative mt-1"><span className="absolute left-4 top-3 text-sm text-slate-500">RM</span><input className="field !mb-0 pl-12" type="number" min="0" max="1000" step="0.5" value={(form.minimumOrderCents / 100).toFixed(2)} onChange={(event) => setForm({ ...form, minimumOrderCents: Math.round(Number(event.target.value) * 100) })} /></div>
+                  <div className="relative mt-1"><span className="absolute left-4 top-3 text-sm text-slate-500">RM</span><input className="field !mb-0 !pl-12" type="number" min="0" max="1000" step="0.5" value={(form.minimumOrderCents / 100).toFixed(2)} onChange={(event) => setForm({ ...form, minimumOrderCents: Math.round(Number(event.target.value) * 100) })} /></div>
                 </label>
               </div>
             </section>
@@ -756,7 +1239,7 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
             <button className="w-full rounded-2xl bg-brand px-5 py-4 font-bold text-white shadow-sm transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60" disabled={saving}>{saving ? 'Saving settings…' : restaurant ? 'Save changes' : 'Create restaurant'}</button>
             {restaurant && <button type="button" className="w-full text-sm font-bold text-slate-500 hover:text-ink" onClick={() => setForm(profileToForm(restaurant))}>Discard unsaved changes</button>}
           </aside>
-        </form> : restaurant ? <MenuManager /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Create your restaurant profile first</p><p className="mt-2 text-slate-500">Save your restaurant details before adding categories and menu items.</p><button type="button" className="mt-5 rounded-xl bg-brand px-5 py-3 font-bold text-white" onClick={() => setWorkspace('profile')}>Complete restaurant profile</button></div>}
+        </form> : restaurant ? <MenuManager restaurantId={restaurant.id} /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Create your restaurant profile first</p><p className="mt-2 text-slate-500">Save your restaurant details before adding categories and menu items.</p><button type="button" className="mt-5 rounded-xl bg-brand px-5 py-3 font-bold text-white" onClick={() => setWorkspace('profile')}>Complete restaurant profile</button></div>}
       </main>
     </div>
   );
@@ -807,7 +1290,7 @@ function currentDiscountedPrice(item: ManagedMenuItem) {
     : Math.max(0, item.basePriceCents - discount.value);
 }
 
-function MenuManager() {
+function MenuManager({ restaurantId }: { restaurantId: string }) {
   const [categories, setCategories] = useState<MenuCategory[] | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -817,7 +1300,7 @@ function MenuManager() {
   async function loadMenu() {
     setError('');
     try {
-      const response = await api<{ categories: MenuCategory[] }>('/owner/menu');
+      const response = await api<{ categories: MenuCategory[] }>(ownerPath('/owner/menu', restaurantId));
       setCategories(response.categories);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to load menu.');
@@ -829,7 +1312,7 @@ function MenuManager() {
   async function deleteCategory(category: MenuCategory) {
     if (!window.confirm(`Delete “${category.name}”? Categories with menu items cannot be deleted.`)) return;
     try {
-      await api(`/owner/menu/categories/${category.id}`, { method: 'DELETE' });
+      await api(ownerPath(`/owner/menu/categories/${category.id}`, restaurantId), { method: 'DELETE' });
       setNotice('Category deleted.');
       void loadMenu();
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to delete category.'); }
@@ -838,7 +1321,7 @@ function MenuManager() {
   async function deleteItem(item: ManagedMenuItem) {
     if (!window.confirm(`Delete “${item.name}”? This cannot be undone.`)) return;
     try {
-      await api(`/owner/menu/items/${item.id}`, { method: 'DELETE' });
+      await api(ownerPath(`/owner/menu/items/${item.id}`, restaurantId), { method: 'DELETE' });
       setNotice('Menu item deleted.');
       void loadMenu();
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to delete item.'); }
@@ -872,8 +1355,8 @@ function MenuManager() {
           </div>}
         </section>)}
       </div>}
-      {categoryEditor && <CategoryEditor category={categoryEditor.category} onClose={() => setCategoryEditor(null)} onSaved={(message) => { setCategoryEditor(null); setNotice(message); void loadMenu(); }} onError={setError} />}
-      {itemEditor && <MenuItemEditor key={itemEditor.item?.id || `new-${itemEditor.categoryId}`} item={itemEditor.item} categoryId={itemEditor.categoryId} categories={categories || []} onClose={() => setItemEditor(null)} onSaved={(message) => { setItemEditor(null); setNotice(message); void loadMenu(); }} />}
+      {categoryEditor && <CategoryEditor restaurantId={restaurantId} category={categoryEditor.category} onClose={() => setCategoryEditor(null)} onSaved={(message) => { setCategoryEditor(null); setNotice(message); void loadMenu(); }} onError={setError} />}
+      {itemEditor && <MenuItemEditor restaurantId={restaurantId} key={itemEditor.item?.id || `new-${itemEditor.categoryId}`} item={itemEditor.item} categoryId={itemEditor.categoryId} categories={categories || []} onClose={() => setItemEditor(null)} onSaved={(message) => { setItemEditor(null); setNotice(message); void loadMenu(); }} />}
     </div>
   );
 }
@@ -893,13 +1376,13 @@ function MenuItemRow({ item, onEdit, onDelete }: { item: ManagedMenuItem; onEdit
   </div>;
 }
 
-function CategoryEditor({ category, onClose, onSaved, onError }: { category?: MenuCategory; onClose: () => void; onSaved: (message: string) => void; onError: (message: string) => void }) {
+function CategoryEditor({ restaurantId, category, onClose, onSaved, onError }: { restaurantId: string; category?: MenuCategory; onClose: () => void; onSaved: (message: string) => void; onError: (message: string) => void }) {
   const [form, setForm] = useState<MenuCategoryDraft>(category ? { name: category.name, description: category.description || '', isAvailable: category.isAvailable, displayOrder: category.displayOrder } : blankCategory());
   const [saving, setSaving] = useState(false);
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setSaving(true); onError('');
     try {
-      await api(category ? `/owner/menu/categories/${category.id}` : '/owner/menu/categories', { method: category ? 'PUT' : 'POST', body: JSON.stringify(form) });
+      await api(ownerPath(category ? `/owner/menu/categories/${category.id}` : '/owner/menu/categories', restaurantId), { method: category ? 'PUT' : 'POST', body: JSON.stringify(form) });
       onSaved(category ? 'Category updated.' : 'Category created.');
     } catch (requestError) { onError(requestError instanceof Error ? requestError.message : 'Unable to save category.'); } finally { setSaving(false); }
   }
@@ -908,7 +1391,7 @@ function CategoryEditor({ category, onClose, onSaved, onError }: { category?: Me
   </Modal>;
 }
 
-function MenuItemEditor({ item, categoryId, categories, onClose, onSaved }: { item?: ManagedMenuItem; categoryId: string; categories: MenuCategory[]; onClose: () => void; onSaved: (message: string) => void }) {
+function MenuItemEditor({ restaurantId, item, categoryId, categories, onClose, onSaved }: { restaurantId: string; item?: ManagedMenuItem; categoryId: string; categories: MenuCategory[]; onClose: () => void; onSaved: (message: string) => void }) {
   const [form, setForm] = useState<MenuItemDraft>(item ? menuItemToDraft(item) : blankMenuItem(categoryId));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -927,13 +1410,13 @@ function MenuItemEditor({ item, categoryId, categories, onClose, onSaved }: { it
     setSaving(true);
     const payload = { ...form, discount: form.discount ? { ...form.discount, startsAt: new Date(form.discount.startsAt).toISOString(), endsAt: form.discount.endsAt ? new Date(form.discount.endsAt).toISOString() : null } : null };
     try {
-      await api(item ? `/owner/menu/items/${item.id}` : '/owner/menu/items', { method: item ? 'PUT' : 'POST', body: JSON.stringify(payload) });
+      await api(ownerPath(item ? `/owner/menu/items/${item.id}` : '/owner/menu/items', restaurantId), { method: item ? 'PUT' : 'POST', body: JSON.stringify(payload) });
       onSaved(item ? 'Menu item updated.' : 'Menu item added to your catalogue.');
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to save menu item.'); } finally { setSaving(false); }
   }
   return <Modal title={item ? 'Edit menu item' : 'Add menu item'} onClose={onClose} wide>
     <form onSubmit={save} className="space-y-7"><div className="grid gap-5 md:grid-cols-[150px_1fr]"><div className="relative grid h-36 place-items-center overflow-hidden rounded-2xl bg-sage text-4xl font-black text-brand">{form.imageUrl ? <img src={form.imageUrl} alt="Item preview" className="h-full w-full object-cover" /> : form.name.slice(0, 1).toUpperCase() || 'M'}{form.imageUrl && <button type="button" className="absolute right-2 top-2 rounded-lg bg-ink/80 px-2 py-1 text-[11px] font-bold text-white hover:bg-ink" onClick={() => setForm({ ...form, imageUrl: null })}>Remove</button>}<label className="absolute inset-x-2 bottom-2 cursor-pointer rounded-lg bg-white/95 px-2 py-1.5 text-center text-xs font-bold text-ink shadow-sm">{form.imageUrl ? 'Change image' : 'Upload image'}<input className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" onChange={readImage} /></label></div><div className="grid gap-4 sm:grid-cols-2"><label className="block text-sm font-bold text-slate-700">Item name<input className="field mt-1 !mb-0" required value={form.name} placeholder="e.g. Charcoal chicken bowl" onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Menu category<select className="field mt-1 !mb-0 bg-white" value={form.categoryId} onChange={(event) => setForm({ ...form, categoryId: event.target.value })}>{categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label><label className="block text-sm font-bold text-slate-700 sm:col-span-2">Description <span className="font-normal text-slate-400">(optional)</span><textarea className="field mt-1 min-h-20 !mb-0" maxLength={1000} value={form.description} placeholder="Describe the dish, ingredients, and serving size." onChange={(event) => setForm({ ...form, description: event.target.value })} /></label></div></div>
-      <section className="rounded-2xl bg-cream p-5"><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Pricing & availability</p><div className="mt-4 grid gap-4 sm:grid-cols-4"><MoneyInput label="Base price" cents={form.basePriceCents} onChange={(basePriceCents) => setForm({ ...form, basePriceCents })} /><label className="block text-sm font-bold text-slate-700">Preparation time<div className="relative mt-1"><input className="field !mb-0 pr-12" type="number" min="1" max="240" value={form.preparationTimeMinutes} onChange={(event) => setForm({ ...form, preparationTimeMinutes: Number(event.target.value) })} /><span className="absolute right-4 top-3 text-sm text-slate-500">min</span></div></label><label className="block text-sm font-bold text-slate-700">Display order<input className="field mt-1 !mb-0" type="number" min="0" value={form.displayOrder} onChange={(event) => setForm({ ...form, displayOrder: Number(event.target.value) })} /></label><label className="flex items-center gap-2 self-end pb-3 text-sm font-bold text-slate-700"><input type="checkbox" checked={form.isAvailable} onChange={(event) => setForm({ ...form, isAvailable: event.target.checked })} /> Available to order</label></div></section>
+      <section className="rounded-2xl bg-cream p-5"><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Pricing & availability</p><div className="mt-4 grid gap-4 sm:grid-cols-4"><MoneyInput label="Base price" cents={form.basePriceCents} onChange={(basePriceCents) => setForm({ ...form, basePriceCents })} /><label className="block text-sm font-bold text-slate-700">Preparation time<div className="relative mt-1"><input className="field !mb-0 !pr-12" type="number" min="1" max="240" value={form.preparationTimeMinutes} onChange={(event) => setForm({ ...form, preparationTimeMinutes: Number(event.target.value) })} /><span className="absolute right-4 top-3 text-sm text-slate-500">min</span></div></label><label className="block text-sm font-bold text-slate-700">Display order<input className="field mt-1 !mb-0" type="number" min="0" value={form.displayOrder} onChange={(event) => setForm({ ...form, displayOrder: Number(event.target.value) })} /></label><label className="flex items-center gap-2 self-end pb-3 text-sm font-bold text-slate-700"><input type="checkbox" checked={form.isAvailable} onChange={(event) => setForm({ ...form, isAvailable: event.target.checked })} /> Available to order</label></div></section>
       <ChoiceGroupEditor title="Variations" description="Let customers choose sizes, spice levels, or other required configurations." groups={form.variations} onChange={(groups) => updateGroups('variations', groups)} />
       <ChoiceGroupEditor title="Add-ons" description="Offer optional extras such as drinks, toppings, or sides." groups={form.addOnGroups} onChange={(groups) => updateGroups('addOnGroups', groups)} />
       <DiscountEditor discount={form.discount} basePriceCents={form.basePriceCents} onChange={(discount) => setForm({ ...form, discount })} />
@@ -943,7 +1426,7 @@ function MenuItemEditor({ item, categoryId, categories, onClose, onSaved }: { it
 }
 
 function MoneyInput({ label, cents, onChange }: { label: string; cents: number; onChange: (cents: number) => void }) {
-  return <label className="block text-sm font-bold text-slate-700">{label}<div className="relative mt-1"><span className="absolute left-4 top-3 text-sm text-slate-500">RM</span><input className="field !mb-0 pl-12" type="number" min="0" max="10000" step="0.01" value={(cents / 100).toFixed(2)} onChange={(event) => onChange(Math.round(Number(event.target.value) * 100))} /></div></label>;
+  return <label className="block text-sm font-bold text-slate-700">{label}<div className="relative mt-1"><span className="absolute left-4 top-3 text-sm text-slate-500">RM</span><input className="field !mb-0 !pl-12" type="number" min="0" max="10000" step="0.01" value={(cents / 100).toFixed(2)} onChange={(event) => onChange(Math.round(Number(event.target.value) * 100))} /></div></label>;
 }
 
 function ChoiceGroupEditor({ title, description, groups, onChange }: { title: string; description: string; groups: MenuChoiceGroup[]; onChange: (groups: MenuChoiceGroup[]) => void }) {
@@ -976,19 +1459,26 @@ function CustomerDashboard({
   onSignOut: () => void;
 }) {
   const [tab, setTab] = useState('overview');
-  const tabs = ['overview', 'restaurants', 'addresses', 'orders', 'favorites', 'payments', 'reviews', 'loyalty'];
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const tabs = ['overview', 'restaurants', 'addresses', 'orders', 'notifications', 'favorites', 'payments', 'reviews', 'loyalty'];
+
+  useEffect(() => {
+    api<{ unreadCount: number }>('/notifications')
+      .then((response) => setUnreadNotifications(response.unreadCount))
+      .catch(() => undefined);
+  }, [tab]);
 
   return (
     <div className="min-h-screen bg-cream text-ink">
       <header className="flex items-center justify-between border-b border-sage bg-white px-6 py-5">
         <Brand />
-        <button
-          type="button"
-          className="rounded-full border border-sage px-4 py-2 text-sm font-semibold transition hover:bg-sage"
-          onClick={onSignOut}
-        >
-          Sign out
-        </button>
+        <div className="flex items-center gap-2">
+          <button type="button" className="relative grid h-10 w-10 place-items-center rounded-full border border-sage text-lg text-brand transition hover:bg-sage" aria-label="Open notifications" onClick={() => setTab('notifications')}>
+            ◔
+            {unreadNotifications > 0 && <span className="absolute -right-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-black text-white">{unreadNotifications > 9 ? '9+' : unreadNotifications}</span>}
+          </button>
+          <button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold transition hover:bg-sage" onClick={onSignOut}>Sign out</button>
+        </div>
       </header>
       <main className="mx-auto flex max-w-6xl gap-8 px-6 py-10 max-md:flex-col">
         <aside className="w-56 shrink-0 max-md:w-full">
@@ -1016,6 +1506,7 @@ function CustomerDashboard({
           {tab === 'restaurants' && <RestaurantMenuPanel />}
           {tab === 'addresses' && <AddressesPanel />}
           {tab === 'orders' && <OrdersPanel />}
+          {tab === 'notifications' && <NotificationsPanel />}
           {tab === 'favorites' && <FavoritesPanel />}
           {tab === 'payments' && <PaymentsPanel />}
           {tab === 'reviews' && <ReviewsPanel />}
