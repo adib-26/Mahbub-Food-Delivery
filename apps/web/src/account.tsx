@@ -3,10 +3,13 @@ import { api } from './api';
 import {
   addMapPin,
   clearMapPin,
+  geocodeMalaysiaQuery,
   GOOGLE_MAPS_AUTH_FAILURE_EVENT,
   googleMapsApiKey,
   googleMapsMapId,
   loadGoogleMaps,
+  locationFromPlace,
+  reverseGeocodeLocation,
   type GoogleMapsApi,
   type GooglePlace,
   type MapPin,
@@ -167,13 +170,18 @@ function GoogleAddressField({
   onChange,
   onPlaceSelected,
   autoFocus = false,
+  required = true,
+  compact = false,
 }: {
   value: string;
   onChange: (value: string) => void;
   onPlaceSelected: (place: GooglePlace) => void;
   autoFocus?: boolean;
+  required?: boolean;
+  compact?: boolean;
 }) {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputId = compact ? 'delivery-map-place-search' : 'delivery-address-place-search';
+  const helpId = `${inputId}-help`;
   const placeSelectedRef = useRef(onPlaceSelected);
   const [status, setStatus] = useState<'loading' | 'ready' | 'searching' | 'not-found' | 'service-error' | 'unavailable'>('loading');
 
@@ -183,89 +191,89 @@ function GoogleAddressField({
 
   useEffect(() => {
     let active = true;
-    let listener: { remove: () => void } | undefined;
-
     loadGoogleMaps()
-      .then((googleMaps) => {
-        if (!active || !inputRef.current) return;
-        const autocomplete = new googleMaps.maps.places.Autocomplete(inputRef.current, {
-          fields: ['address_components', 'formatted_address', 'geometry'],
-          types: ['address'],
-          componentRestrictions: { country: 'my' },
-        });
-        listener = googleMaps.maps.event.addListener(autocomplete, 'place_changed', () => {
-          placeSelectedRef.current(autocomplete.getPlace());
-        });
-        setStatus('ready');
+      .then(() => {
+        if (active) setStatus('ready');
       })
       .catch(() => {
         if (active) setStatus('unavailable');
       });
-
     return () => {
       active = false;
-      listener?.remove();
     };
   }, []);
 
   function searchTypedAddress() {
     const query = value.trim();
-    if (!query) return;
+    if (query.length < 2) {
+      setStatus('not-found');
+      return;
+    }
     setStatus('searching');
-    loadGoogleMaps()
-      .then((googleMaps) => {
-        const geocoder = new googleMaps.maps.Geocoder();
-        geocoder.geocode({
-          address: query,
-          region: 'MY',
-          componentRestrictions: { country: 'MY' },
-        }, (results, geocodeStatus) => {
-          if (geocodeStatus === 'OK' && results[0]) {
-            placeSelectedRef.current(results[0]);
-            setStatus('ready');
-          } else if (geocodeStatus === 'ZERO_RESULTS') {
-            setStatus('not-found');
-          } else {
-            setStatus('service-error');
-          }
-        });
+    geocodeMalaysiaQuery(query)
+      .then((place) => {
+        placeSelectedRef.current(place);
+        setStatus('ready');
       })
-      .catch(() => setStatus('unavailable'));
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message.toLowerCase() : '';
+        if (message.includes('denied') || message.includes('not authorized') || message.includes('request denied') || message.includes('geocoding api') || message.includes('geocoding key')) setStatus('service-error');
+        else if (message.includes('not configured') || message.includes('could not load') || message.includes('rejected')) setStatus('unavailable');
+        else setStatus('not-found');
+      });
   }
+
+  const helpText = status === 'ready'
+    ? 'Type a place name such as KLCC or Pavilion, then press Enter.'
+    : status === 'loading'
+      ? 'Loading map search…'
+      : status === 'searching'
+        ? 'Finding that place on the map…'
+        : status === 'not-found'
+          ? 'We could not find that place. Try a landmark, postcode, or fuller address.'
+          : status === 'service-error'
+            ? 'Google could not look up that place. Confirm GOOGLE_GEOCODING_API_KEY is set and Geocoding API is enabled for that key.'
+            : 'Map search is unavailable, so you can enter the address manually.';
 
   return (
     <div>
-      <label className="block text-sm font-bold text-slate-700">
-        <span className="mb-1.5 block">Search delivery address</span>
-        <input
-          ref={inputRef}
-          className="field"
-          placeholder="Search Google Maps"
-          required
-          minLength={3}
-          autoFocus={autoFocus}
-          autoComplete="street-address"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter') return;
-            event.preventDefault();
-            searchTypedAddress();
-          }}
-        />
+      <label htmlFor={inputId} className="block text-sm font-bold text-slate-700">
+        <span className={compact ? 'sr-only' : 'mb-1.5 block'}>Search a place in Malaysia</span>
+        <span className="flex gap-2">
+          <input
+            id={inputId}
+            name="placeSearch"
+            className={`field ${compact ? '!mb-0 bg-white' : ''}`}
+            placeholder="Search a place, e.g. KLCC"
+            required={required}
+            minLength={2}
+            autoFocus={autoFocus}
+            autoComplete="street-address"
+            enterKeyHint="search"
+            aria-describedby={helpId}
+            value={value}
+            onChange={(event) => {
+              setStatus('ready');
+              onChange(event.target.value);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter') return;
+              event.preventDefault();
+              searchTypedAddress();
+            }}
+          />
+          <button
+            type="button"
+            className={`${compact ? '!mb-0' : 'mb-3'} shrink-0 rounded-xl bg-brand px-4 py-2 text-sm font-bold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60`}
+            disabled={status === 'searching' || status === 'unavailable'}
+            onClick={searchTypedAddress}
+          >
+            {status === 'searching' ? 'Finding…' : 'Find'}
+          </button>
+        </span>
       </label>
-      <p className="-mt-1 mb-4 text-xs text-slate-500">
-        {status === 'ready'
-          ? 'Choose a result, or press Enter to find and center it on the map.'
-          : status === 'loading'
-            ? 'Loading address search…'
-            : status === 'searching'
-              ? 'Finding your address on the map…'
-              : status === 'not-found'
-                ? 'We could not find that address. Try a more specific search or tap the map.'
-                : status === 'service-error'
-                  ? 'Google address search is not authorized. Enable Geocoding API for this key in Google Cloud.'
-                  : 'Map search is unavailable, so you can enter the address manually.'}
+      <p id={helpId} className={`${compact ? 'mt-2' : '-mt-1 mb-4'} text-xs ${status === 'not-found' || status === 'service-error' || status === 'unavailable' ? 'font-semibold text-red-700' : 'text-slate-500'}`} role="status">
+        {helpText}
       </p>
     </div>
   );
@@ -400,14 +408,13 @@ function AddressMap({
         const latLng = event.latLng;
         if (!latLng) return;
         const location = { lat: latLng.lat(), lng: latLng.lng() };
-        try {
-          const geocoder = new googleMaps.maps.Geocoder();
-          geocoder.geocode({ location }, (results, status) => {
-            if (active) addressSelectedRef.current(status === 'OK' ? results[0] : undefined, location);
+        reverseGeocodeLocation(location)
+          .then((place) => {
+            if (active) addressSelectedRef.current(place, location);
+          })
+          .catch(() => {
+            if (active) addressSelectedRef.current(undefined, location);
           });
-        } catch {
-          if (active) addressSelectedRef.current(undefined, location);
-        }
       });
     } catch (error) {
       setMapError(errorMessage(error));
@@ -439,30 +446,12 @@ function AddressMap({
       map.setZoom(16);
     }
 
-    let geocoder: InstanceType<GoogleMapsApi['maps']['Geocoder']>;
-    try {
-      geocoder = new googleMaps.maps.Geocoder();
-    } catch (error) {
-      setMapError(errorMessage(error));
-      return undefined;
-    }
     const geocode = (address: Address) => {
       const storedLocation = storedAddressLocation(address);
       if (storedLocation) return Promise.resolve(storedLocation);
-      return new Promise<MapsLatLngLiteral | null>((resolve) => {
-        geocoder.geocode({
-          address: addressSearchText(address),
-          region: 'MY',
-          componentRestrictions: { country: 'MY' },
-        }, (results, status) => {
-          if (status !== 'OK' || !results[0]?.geometry.location) {
-            resolve(null);
-            return;
-          }
-          const location = results[0].geometry.location;
-          resolve({ lat: location.lat(), lng: location.lng() });
-        });
-      });
+      return geocodeMalaysiaQuery(addressSearchText(address))
+        .then((place) => locationFromPlace(place))
+        .catch(() => null);
     };
 
     Promise.all(addresses.map((address) => geocode(address)))
@@ -513,21 +502,6 @@ function AddressMap({
 
   return (
     <section className="flex min-h-[31rem] flex-col overflow-hidden border-b border-sage bg-cream xl:border-b-0 xl:border-r">
-      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
-        <div>
-          <p className="font-black text-ink">Choose your delivery pin</p>
-          <p className="text-xs text-slate-500">Tap the map and we’ll fill the delivery details alongside.</p>
-        </div>
-        <div>
-          <button
-            type="button"
-            className="rounded-xl bg-brand px-3 py-2 text-xs font-bold text-white transition hover:bg-emerald-800"
-            onClick={onAddAddress}
-          >
-            Add details
-          </button>
-        </div>
-      </div>
       <div className="relative min-h-[21rem] flex-1">
         <div ref={mapElementRef} className="absolute inset-0 w-full bg-slate-200" aria-label="Delivery address map" />
         <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full bg-ink/90 px-4 py-2 text-center text-xs font-bold text-white shadow-lg">
@@ -543,7 +517,6 @@ export function AddressesPanel() {
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState(emptyAddressForm);
   const [selectedLocation, setSelectedLocation] = useState<MapsLatLngLiteral | null>(null);
-  const [pinStatus, setPinStatus] = useState<'idle' | 'resolved' | 'needs-review'>('idle');
   const [focusedAddressId, setFocusedAddressId] = useState<string | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const [error, setError] = useState('');
@@ -580,7 +553,6 @@ export function AddressesPanel() {
       });
       setForm(emptyAddressForm);
       setSelectedLocation(null);
-      setPinStatus('idle');
       setFocusedAddressId(address.id);
       setShowForm(false);
     } catch (requestError) {
@@ -626,18 +598,18 @@ export function AddressesPanel() {
   }
 
   function handlePlaceSelected(place: GooglePlace | undefined, pinLocation?: MapsLatLngLiteral) {
-    const geometryLocation = place?.geometry?.location;
-    const location = pinLocation || (geometryLocation ? { lat: geometryLocation.lat(), lng: geometryLocation.lng() } : null);
+    const location = pinLocation || locationFromPlace(place);
+    const streetNumber = place ? placeComponent(place, 'street_number') : '';
+    const route = place ? placeComponent(place, 'route') : '';
+    const premise = place ? placeComponent(place, 'premise') || placeComponent(place, 'point_of_interest') : '';
 
     setForm((current) => {
       if (!place) {
         return { ...current, line1: '', line2: '', city: '', state: '', postalCode: '', country: 'Malaysia' };
       }
-      const streetNumber = placeComponent(place, 'street_number');
-      const route = placeComponent(place, 'route');
       return {
         ...current,
-        line1: [streetNumber, route].filter(Boolean).join(' ') || place.formatted_address || current.line1,
+        line1: [streetNumber, route].filter(Boolean).join(' ') || premise || place.formatted_address || current.line1,
         line2: placeComponent(place, 'subpremise') || current.line2,
         city: placeComponent(place, 'locality')
           || placeComponent(place, 'postal_town')
@@ -649,7 +621,6 @@ export function AddressesPanel() {
       };
     });
     setSelectedLocation(location);
-    setPinStatus(location ? (place ? 'resolved' : 'needs-review') : 'idle');
     setFocusedAddressId(null);
     revealAddressEditor();
   }
@@ -657,7 +628,6 @@ export function AddressesPanel() {
   function openAddressForm() {
     setForm(emptyAddressForm);
     setSelectedLocation(null);
-    setPinStatus('idle');
     setFocusedAddressId(null);
     revealAddressEditor();
   }
@@ -665,13 +635,12 @@ export function AddressesPanel() {
   function closeAddressForm() {
     setForm(emptyAddressForm);
     setSelectedLocation(null);
-    setPinStatus('idle');
     setFocusedAddressId(addresses?.find((address) => address.is_default)?.id || addresses?.[0]?.id || null);
     setShowForm(false);
   }
 
   return (
-    <PanelShell title="Delivery addresses" subtitle="Keep accurate drop-off points ready for a faster, smoother checkout.">
+    <PanelShell title="Delivery addresses" subtitle="Keep delivery details ready for a faster, smoother checkout.">
       <InlineError message={error} />
       {!addresses ? (
         <div className="grid min-h-72 place-items-center rounded-3xl bg-cream text-sm font-semibold text-slate-500">
@@ -694,10 +663,10 @@ export function AddressesPanel() {
                 <div>
                   <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Delivery details</p>
                   <h3 className="mt-1 text-xl font-black text-ink">Confirm your drop-off</h3>
-                  <p className="mt-1 text-sm text-slate-500">The map pin and address fields below are saved together.</p>
+                  <p className="mt-1 text-sm text-slate-500">Review the address details before saving this location.</p>
                 </div>
                 <span className={`rounded-full px-3 py-1 text-xs font-bold ${selectedLocation ? 'bg-emerald-100 text-emerald-800' : 'bg-sage text-brand'}`}>
-                  {selectedLocation ? 'Pin set' : 'No pin yet'}
+                  {selectedLocation ? 'Location matched' : 'Add details'}
                 </span>
               </div>
               <GoogleAddressField
@@ -705,19 +674,16 @@ export function AddressesPanel() {
                 autoFocus
                 onChange={(value) => {
                   setSelectedLocation(null);
-                  setPinStatus('idle');
                   setForm({ ...form, line1: value });
                 }}
                 onPlaceSelected={handlePlaceSelected}
               />
               <div className={`mb-5 rounded-2xl border p-3 text-sm ${selectedLocation ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : 'border-sage bg-cream text-slate-600'}`}>
-                <p className="font-bold">{selectedLocation ? 'Delivery pin linked' : 'Choose a precise drop-off point'}</p>
+                <p className="font-bold">{selectedLocation ? 'Location matched' : 'Address details'}</p>
                 <p className="mt-1 text-xs">
-                  {pinStatus === 'needs-review'
-                    ? 'Your pin is set, but Google could not resolve the street. Complete the address manually before saving.'
-                    : selectedLocation
-                      ? 'This location will be saved with the exact point you selected on the map.'
-                      : 'Search for an address or tap the map. You can still save an address manually.'}
+                  {selectedLocation
+                    ? 'This delivery location will be saved with your address.'
+                    : 'Search for an address to complete the fields, or enter the details manually.'}
                 </p>
               </div>
               <div className="grid gap-x-4 sm:grid-cols-2">
@@ -835,7 +801,7 @@ export function AddressesPanel() {
                 <div>
                   <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Delivery details</p>
                   <h3 className="mt-1 text-lg font-black text-ink">Saved locations</h3>
-                  <p className="mt-1 text-sm text-slate-500">Choose one to view its pin, or tap the map to add a new drop-off.</p>
+                  <p className="mt-1 text-sm text-slate-500">Review and manage your saved delivery locations.</p>
                 </div>
                 <span className="rounded-full bg-sage px-3 py-1 text-xs font-bold text-brand">
                   {addresses.length} saved
@@ -843,7 +809,7 @@ export function AddressesPanel() {
               </div>
               <div className="mt-4 max-h-[22rem] flex-1 space-y-3 overflow-y-auto pr-1 xl:max-h-none">
                 {addresses.length === 0 ? (
-                  <EmptyState>Tap the map to choose your first delivery pin, then add the details here.</EmptyState>
+                  <EmptyState>Add your first delivery address to get started.</EmptyState>
                 ) : (
                   addresses.map((address) => {
                     const isFocused = address.id === focusedAddressId;
@@ -858,7 +824,6 @@ export function AddressesPanel() {
                           aria-pressed={isFocused}
                           onClick={() => {
                             setSelectedLocation(null);
-                            setPinStatus('idle');
                             setFocusedAddressId(address.id);
                           }}
                         >

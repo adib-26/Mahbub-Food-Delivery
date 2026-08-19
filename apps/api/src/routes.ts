@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { type PoolClient } from 'pg';
 import { auth, hashPassword, hashToken, issueTokens, randomToken, verifyPassword } from './auth';
 import { pool, tx } from './db';
+import { geocodeAddress, GeocodeLookupError, reverseGeocode } from './geocode';
 import { sendLink, sendNotificationEmail } from './mailer';
 
 export const router = Router();
@@ -949,6 +950,37 @@ router.delete('/owner/menu/items/:id', auth, async (req, res, next) => {
     if (!deleted.rowCount) return res.status(404).json({ error: 'Menu item not found' });
     return res.status(204).end();
   } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/geocode', auth, async (req, res, next) => {
+  try {
+    const { query } = z.object({ query: z.string().trim().min(2).max(200) }).parse(req.query);
+    const place = await geocodeAddress(query);
+    return res.json({ place });
+  } catch (error) {
+    if (error instanceof GeocodeLookupError) {
+      const status = error.status === 'not-found' ? 404 : error.status === 'misconfigured' ? 503 : error.status === 'denied' ? 403 : 502;
+      return res.status(status).json({ error: error.message });
+    }
+    next(error);
+  }
+});
+
+router.get('/geocode/reverse', auth, async (req, res, next) => {
+  try {
+    const { lat, lng } = z.object({
+      lat: z.coerce.number().finite().min(-90).max(90),
+      lng: z.coerce.number().finite().min(-180).max(180),
+    }).parse(req.query);
+    const place = await reverseGeocode(lat, lng);
+    return res.json({ place });
+  } catch (error) {
+    if (error instanceof GeocodeLookupError) {
+      const status = error.status === 'not-found' ? 404 : error.status === 'misconfigured' ? 503 : error.status === 'denied' ? 403 : 502;
+      return res.status(status).json({ error: error.message });
+    }
     next(error);
   }
 });

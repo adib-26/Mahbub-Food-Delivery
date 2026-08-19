@@ -160,6 +160,7 @@ SMTP_FROM=no-reply@mahbub-food.local
 PENDING_ORDER_EXPIRY_HOURS=2
 VITE_GOOGLE_MAPS_API_KEY=your-browser-restricted-google-maps-key
 VITE_GOOGLE_MAPS_MAP_ID=344249d71a3e2b5d34632aae
+GOOGLE_GEOCODING_API_KEY=your-server-geocoding-key
 ```
 
 Notes:
@@ -168,7 +169,7 @@ Notes:
 - The web Vite config reads the root `.env`, so add `VITE_GOOGLE_MAPS_API_KEY` and `VITE_GOOGLE_MAPS_MAP_ID` there for local development (or export them before starting Vite). Vite does not load arbitrary TOML files automatically.
 - For the **API container**, `docker-compose.yml` overrides `SMTP_HOST=mailpit` and `DATABASE_URL=…@db:5432…` so those services resolve on the Compose network.
 - Pending orders that have not been accepted within `PENDING_ORDER_EXPIRY_HOURS` (2 by default) are automatically cancelled. The API checks at startup, every 15 minutes, and whenever customer or restaurant order lists are loaded.
-- The customer **Account → Addresses** panel uses the Google Maps JavaScript API in satellite-with-labels mode, Places address autocomplete, postcode geocoding, and map-tap delivery pin selection. Its Map ID is `344249d71a3e2b5d34632aae` (or override it with `VITE_GOOGLE_MAPS_MAP_ID`). Enable **Maps JavaScript API**, **Places API**, **Geocoding API**, and billing in Google Cloud, then add a browser key to `VITE_GOOGLE_MAPS_API_KEY`. Restrict that key to your web app’s HTTP referrers. With Docker Compose, the key and Map ID are passed to the web image at build time; rebuild after changing either.
+- The customer **Account → Addresses** panel draws the map with `VITE_GOOGLE_MAPS_API_KEY` (Maps JavaScript API, Map ID `344249d71a3e2b5d34632aae`). Place search and reverse lookup go through the API using `GOOGLE_GEOCODING_API_KEY` so the Geocoding key stays off the browser. Restrict the map key to HTTP referrers and the geocoding key to the Geocoding API.
 
 ## Database schema
 
@@ -211,6 +212,8 @@ GET    /api/addresses
 POST   /api/addresses
 DELETE /api/addresses/:id
 PATCH  /api/addresses/:id/default
+GET    /api/geocode?query=
+GET    /api/geocode/reverse?lat=&lng=
 GET    /api/favorites
 POST   /api/favorites/:restaurantId
 DELETE /api/favorites/:restaurantId
