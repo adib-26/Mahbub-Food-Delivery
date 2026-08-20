@@ -1,5 +1,9 @@
 node_modules
 dist
-.env
 coverage
 .DS_Store
+
+# Local secrets. Copy .env.example → .env and fill values on this machine only.
+.env
+.env.*
+!.env.example

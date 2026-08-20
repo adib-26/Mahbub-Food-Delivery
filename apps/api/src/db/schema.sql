@@ -134,6 +134,27 @@ CREATE TABLE IF NOT EXISTS coupons (
   description TEXT NOT NULL,
   CHECK((discount_type <> 'PERCENTAGE' OR value <= 100) AND (ends_at IS NULL OR ends_at > starts_at))
 );
+CREATE TABLE IF NOT EXISTS loyalty_reward_coupons (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code CITEXT NOT NULL UNIQUE,
+  threshold_points INT NOT NULL CHECK(threshold_points > 0 AND threshold_points % 60 = 0),
+  value_cents INT NOT NULL DEFAULT 200 CHECK(value_cents = 200),
+  redeemed_order_id UUID UNIQUE REFERENCES orders(id),
+  redeemed_at TIMESTAMPTZ,
+  issued_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(user_id, threshold_points),
+  CHECK((redeemed_order_id IS NULL) = (redeemed_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS loyalty_reward_coupons_available_idx ON loyalty_reward_coupons(user_id, threshold_points) WHERE redeemed_at IS NULL;
+INSERT INTO loyalty_reward_coupons(user_id, code, threshold_points, value_cents)
+SELECT u.id,
+       'LOYALTY-' || UPPER(MD5(u.id::text || ':' || milestone.threshold_points::text)),
+       milestone.threshold_points,
+       200
+FROM users u
+CROSS JOIN LATERAL generate_series(60, (u.loyalty_points / 60) * 60, 60) AS milestone(threshold_points)
+ON CONFLICT (user_id, threshold_points) DO NOTHING;
 CREATE TABLE IF NOT EXISTS order_status_events (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
@@ -158,7 +179,7 @@ CREATE TABLE IF NOT EXISTS notification_preferences (
 CREATE TABLE IF NOT EXISTS notifications (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  type TEXT NOT NULL CHECK(type IN ('ORDER_PLACED','ORDER_ACCEPTED','RIDER_ASSIGNED','DELIVERED','PROMOTION','LOW_INVENTORY')),
+  type TEXT NOT NULL CHECK(type IN ('ORDER_PLACED','ORDER_ACCEPTED','RIDER_ASSIGNED','DELIVERED','ORDER_CANCELLED','PROMOTION')),
   category TEXT NOT NULL CHECK(category IN ('ORDER_UPDATE','PROMOTION','OPERATIONAL')),
   title TEXT NOT NULL,
   message TEXT NOT NULL,
@@ -169,6 +190,8 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS notifications_user_created_idx ON notifications(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications(user_id, read_at) WHERE read_at IS NULL;
+ALTER TABLE notifications DROP CONSTRAINT IF EXISTS notifications_type_check;
+ALTER TABLE notifications ADD CONSTRAINT notifications_type_check CHECK(type IN ('ORDER_PLACED','ORDER_ACCEPTED','RIDER_ASSIGNED','DELIVERED','ORDER_CANCELLED','PROMOTION'));
 CREATE TABLE IF NOT EXISTS notification_deliveries (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   notification_id UUID NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,

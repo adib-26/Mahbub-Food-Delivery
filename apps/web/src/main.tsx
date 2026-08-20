@@ -141,7 +141,7 @@ function Auth({
   onForgotPassword: () => void;
 }) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [form, setForm] = useState({ email: '', password: '', fullName: '' });
+  const [form, setForm] = useState({ email: '', password: '', fullName: '', phone: '' });
   const [accountRole, setAccountRole] = useState<AccountRole>('CUSTOMER');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -221,14 +221,29 @@ function Auth({
       </p>
       <form onSubmit={submit}>
         {mode === 'register' && (
-          <input
-            className="field"
-            autoComplete="name"
-            placeholder="Full name"
-            required
-            value={form.fullName}
-            onChange={(event) => setForm({ ...form, fullName: event.target.value })}
-          />
+          <>
+            <label className="sr-only" htmlFor="register-name">Full name</label>
+            <input
+              id="register-name"
+              className="field"
+              autoComplete="name"
+              placeholder="Full name"
+              required
+              value={form.fullName}
+              onChange={(event) => setForm({ ...form, fullName: event.target.value })}
+            />
+            <label className="sr-only" htmlFor="register-phone">WhatsApp number</label>
+            <input
+              id="register-phone"
+              className="field"
+              type="tel"
+              inputMode="tel"
+              autoComplete="tel"
+              placeholder="WhatsApp number (optional)"
+              value={form.phone}
+              onChange={(event) => setForm({ ...form, phone: event.target.value })}
+            />
+          </>
         )}
         <RoleSelector mode={mode} value={accountRole} onChange={setAccountRole} />
         <input
@@ -1265,7 +1280,13 @@ type MenuItemDraft = Omit<ManagedMenuItem, 'id' | 'description' | 'imageUrl'> & 
 type MenuCategoryDraft = { name: string; description: string; isAvailable: boolean; displayOrder: number };
 
 const money = new Intl.NumberFormat('en-MY', { style: 'currency', currency: 'MYR' });
-const localDateTime = () => new Date().toISOString().slice(0, 16);
+
+function dateTimeLocalValue(date: Date) {
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+const localDateTime = () => dateTimeLocalValue(new Date());
 const blankOption = (): MenuOption => ({ name: '', priceCents: 0, isAvailable: true });
 const blankChoiceGroup = (): MenuChoiceGroup => ({ name: '', minSelections: 0, maxSelections: 1, isRequired: false, options: [blankOption()] });
 const blankCategory = (): MenuCategoryDraft => ({ name: '', description: '', isAvailable: true, displayOrder: 0 });
@@ -1279,7 +1300,9 @@ function menuItemToDraft(item: ManagedMenuItem): MenuItemDraft {
 }
 
 function toLocalControlValue(value?: string | null) {
-  return value ? new Date(value).toISOString().slice(0, 16) : '';
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : dateTimeLocalValue(date);
 }
 
 function currentDiscountedPrice(item: ManagedMenuItem) {
@@ -1327,6 +1350,14 @@ function MenuManager({ restaurantId }: { restaurantId: string }) {
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to delete item.'); }
   }
 
+  async function notifyPromotion(item: ManagedMenuItem) {
+    if (!window.confirm(`Notify customers about the promotion on “${item.name}”?`)) return;
+    try {
+      const response = await api<{ promotionRecipientCount: number }>(ownerPath(`/owner/menu/items/${item.id}/promotion/notify`, restaurantId), { method: 'POST' });
+      setNotice(`Promotion sent to ${response.promotionRecipientCount} customer${response.promotionRecipientCount === 1 ? '' : 's'}.`);
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to notify customers about this promotion.'); }
+  }
+
   const allItems = categories?.flatMap((category) => category.items) || [];
   const availableItems = allItems.filter((item) => item.isAvailable).length;
   return (
@@ -1351,7 +1382,7 @@ function MenuManager({ restaurantId }: { restaurantId: string }) {
             <div className="flex gap-2"><button type="button" className="rounded-lg px-3 py-2 text-sm font-bold text-slate-600 hover:bg-slate-100" onClick={() => setCategoryEditor({ category })}>Edit</button><button type="button" className="rounded-lg px-3 py-2 text-sm font-bold text-red-600 hover:bg-red-50" onClick={() => void deleteCategory(category)}>Delete</button><button type="button" className="rounded-xl bg-brand px-3 py-2 text-sm font-bold text-white hover:bg-emerald-800" onClick={() => setItemEditor({ categoryId: category.id })}>Add item</button></div>
           </div>
           {category.items.length === 0 ? <p className="p-6 text-sm text-slate-500">No menu items in this category yet.</p> : <div className="divide-y divide-slate-100">
-            {category.items.map((item) => <MenuItemRow key={item.id} item={item} onEdit={() => setItemEditor({ item, categoryId: category.id })} onDelete={() => void deleteItem(item)} />)}
+            {category.items.map((item) => <MenuItemRow key={item.id} item={item} onEdit={() => setItemEditor({ item, categoryId: category.id })} onDelete={() => void deleteItem(item)} onNotifyPromotion={() => void notifyPromotion(item)} />)}
           </div>}
         </section>)}
       </div>}
@@ -1365,14 +1396,15 @@ function MenuStat({ label, value, note }: { label: string; value: string; note: 
   return <div className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200"><p className="text-sm font-medium text-slate-500">{label}</p><p className="mt-2 text-3xl font-black">{value}</p><p className="mt-1 text-xs text-slate-400">{note}</p></div>;
 }
 
-function MenuItemRow({ item, onEdit, onDelete }: { item: ManagedMenuItem; onEdit: () => void; onDelete: () => void }) {
+function MenuItemRow({ item, onEdit, onDelete, onNotifyPromotion }: { item: ManagedMenuItem; onEdit: () => void; onDelete: () => void; onNotifyPromotion: () => void }) {
   const salePrice = currentDiscountedPrice(item);
   const discount = item.discount;
+  const canNotifyPromotion = Boolean(discount?.isActive && (!discount.endsAt || new Date(discount.endsAt) > new Date()));
   return <div className="flex gap-4 p-5 sm:items-center sm:px-6">
     <div className="grid h-16 w-16 shrink-0 place-items-center overflow-hidden rounded-2xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1).toUpperCase()}</div>
     <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><p className="font-black">{item.name}</p><span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${item.isAvailable ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>{item.isAvailable ? 'Available' : 'Unavailable'}</span>{salePrice < item.basePriceCents && <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-700">{discount?.discountType === 'PERCENTAGE' ? `${discount.value}% off` : 'Sale'}</span>}</div><p className="mt-1 line-clamp-1 text-sm text-slate-500">{item.description || 'No description yet.'}</p><p className="mt-2 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min prep · {item.variations.length} variation group{item.variations.length === 1 ? '' : 's'} · {item.addOnGroups.length} add-on group{item.addOnGroups.length === 1 ? '' : 's'}</p></div>
     <div className="hidden text-right sm:block"><p className="font-black text-brand">{money.format(salePrice / 100)}</p>{salePrice < item.basePriceCents && <p className="text-xs text-slate-400 line-through">{money.format(item.basePriceCents / 100)}</p>}</div>
-    <div className="flex shrink-0 flex-col gap-1"><button type="button" className="rounded-lg px-2 py-1.5 text-sm font-bold text-brand hover:bg-sage" onClick={onEdit}>Edit</button><button type="button" className="rounded-lg px-2 py-1.5 text-sm font-bold text-red-600 hover:bg-red-50" onClick={onDelete}>Delete</button></div>
+    <div className="flex shrink-0 flex-col gap-1">{canNotifyPromotion && <button type="button" className="rounded-lg px-2 py-1.5 text-sm font-bold text-amber-700 hover:bg-amber-50" onClick={onNotifyPromotion}>Notify customers</button>}<button type="button" className="rounded-lg px-2 py-1.5 text-sm font-bold text-brand hover:bg-sage" onClick={onEdit}>Edit</button><button type="button" className="rounded-lg px-2 py-1.5 text-sm font-bold text-red-600 hover:bg-red-50" onClick={onDelete}>Delete</button></div>
   </div>;
 }
 
@@ -1410,8 +1442,12 @@ function MenuItemEditor({ restaurantId, item, categoryId, categories, onClose, o
     setSaving(true);
     const payload = { ...form, discount: form.discount ? { ...form.discount, startsAt: new Date(form.discount.startsAt).toISOString(), endsAt: form.discount.endsAt ? new Date(form.discount.endsAt).toISOString() : null } : null };
     try {
-      await api(ownerPath(item ? `/owner/menu/items/${item.id}` : '/owner/menu/items', restaurantId), { method: item ? 'PUT' : 'POST', body: JSON.stringify(payload) });
-      onSaved(item ? 'Menu item updated.' : 'Menu item added to your catalogue.');
+      const response = await api<{ promotionRecipientCount?: number }>(ownerPath(item ? `/owner/menu/items/${item.id}` : '/owner/menu/items', restaurantId), { method: item ? 'PUT' : 'POST', body: JSON.stringify(payload) });
+      const baseMessage = item ? 'Menu item updated.' : 'Menu item added to your catalogue.';
+      const promotionMessage = response.promotionRecipientCount
+        ? ` Promotion sent to ${response.promotionRecipientCount} customer${response.promotionRecipientCount === 1 ? '' : 's'}.`
+        : '';
+      onSaved(`${baseMessage}${promotionMessage}`);
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to save menu item.'); } finally { setSaving(false); }
   }
   return <Modal title={item ? 'Edit menu item' : 'Add menu item'} onClose={onClose} wide>

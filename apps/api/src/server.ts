@@ -1,8 +1,12 @@
-import 'dotenv/config';
+import path from 'node:path';
+import dotenv from 'dotenv';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { expireStalePendingOrders, router } from './routes';
+
+dotenv.config();
+dotenv.config({ path: path.resolve(process.cwd(), '../../.env'), override: false });
 
 const app = express();
 app.use(helmet());

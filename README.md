@@ -4,7 +4,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 
 ## Tech stack
 
-- **API:** Node.js, Express, TypeScript, PostgreSQL (`pg`), Zod validation, JWT auth, bcrypt, Nodemailer
+- **API:** Node.js, Express, TypeScript, PostgreSQL (`pg`), Zod validation, JWT auth, bcrypt, Nodemailer, Vonage WhatsApp sandbox
 - **Web:** React 18, Vite, TypeScript, Tailwind CSS
 - **Infrastructure:** Docker Compose, Mailpit (dev email capture), Nginx (production web image)
 
@@ -23,7 +23,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Notification center with unread tracking, order lifecycle alerts, channel preferences, email delivery, push permission, and live polling
 - Payment-method references only — provider token, brand, and last four digits; never raw card data
 - Reviews restricted to delivered orders
-- Loyalty balance and ledger (1 point per RM 1 on delivered orders)
+- Loyalty balance and ledger (1 point per RM 1 on delivered orders), with a personal one-use RM2 coupon unlocked for every 60-point milestone
 - Responsive React + Tailwind account shell
 
 ### Restaurant owner
@@ -35,6 +35,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Menu catalogue with categories, item pricing, image uploads, display order, availability, and preparation times
 - Configurable variation and add-on groups with choices, availability, selection limits, and price adjustments
 - Item-level percentage or fixed-amount discounts with start/end scheduling
+- Promotion alerts for customer accounts, with an owner-controlled “Notify customers” action for active offers
 - Kitchen order queue: accept or reject pending orders, then mark them preparing and ready for pickup
 
 ### Rider
@@ -59,6 +60,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 │   │       ├── auth.ts     # JWT issuing/verification, password hashing
 │   │       ├── db/         # Pool, migrations, schema + seed data
 │   │       ├── mailer.ts   # Nodemailer / Mailpit integration
+│   │       ├── whatsapp.ts # Vonage WhatsApp sandbox sender
 │   │       ├── routes.ts   # REST endpoints
 │   │       └── server.ts   # App entrypoint
 │   └── web/                # React + Vite + Tailwind client
@@ -158,6 +160,11 @@ SMTP_USER=
 SMTP_PASSWORD=
 SMTP_FROM=no-reply@mahbub-food.local
 PENDING_ORDER_EXPIRY_HOURS=2
+VONAGE_API_KEY=your-vonage-api-key
+VONAGE_API_SECRET=your-vonage-api-secret
+VONAGE_WHATSAPP_FROM=14157386102
+VONAGE_MESSAGES_API_URL=https://messages-sandbox.nexmo.com/v1/messages
+VONAGE_DEFAULT_COUNTRY_CODE=60
 VITE_GOOGLE_MAPS_API_KEY=your-browser-restricted-google-maps-key
 VITE_GOOGLE_MAPS_MAP_ID=344249d71a3e2b5d34632aae
 GOOGLE_GEOCODING_API_KEY=your-server-geocoding-key
@@ -170,6 +177,8 @@ Notes:
 - For the **API container**, `docker-compose.yml` overrides `SMTP_HOST=mailpit` and `DATABASE_URL=…@db:5432…` so those services resolve on the Compose network.
 - Pending orders that have not been accepted within `PENDING_ORDER_EXPIRY_HOURS` (2 by default) are automatically cancelled. The API checks at startup, every 15 minutes, and whenever customer or restaurant order lists are loaded.
 - The customer **Account → Addresses** panel draws the map with `VITE_GOOGLE_MAPS_API_KEY` (Maps JavaScript API, Map ID `344249d71a3e2b5d34632aae`). Place search and reverse lookup go through the API using `GOOGLE_GEOCODING_API_KEY` so the Geocoding key stays off the browser. Restrict the map key to HTTP referrers and the geocoding key to the Geocoding API.
+- To enable WhatsApp alerts, set `VONAGE_API_KEY` and `VONAGE_API_SECRET` in `.env`. Messages go through the [Vonage Messages API sandbox](https://dashboard.nexmo.com/messages/sandbox) (`VONAGE_MESSAGES_API_URL` and `VONAGE_WHATSAPP_FROM=14157386102` by default). Allow-list your personal WhatsApp number on that sandbox page, then save the same number in **Account → Notifications** and turn on WhatsApp. Malaysian numbers without a country code use `VONAGE_DEFAULT_COUNTRY_CODE=60`. Sandbox text messages only work inside the 24-hour customer-care window after you message the sandbox number. Mailpit is still only for email.
+- Vonage credentials stay in the local `.env` file, which is gitignored and is never committed. `.env.example` only has empty placeholders.
 
 ## Database schema
 
@@ -178,7 +187,7 @@ Defined in `apps/api/src/db/schema.sql`:
 | Area | Tables |
 |------|--------|
 | Auth / users | `users`, `auth_tokens` |
-| Customer | `addresses`, `favorites`, `payment_methods`, `reviews`, `loyalty_ledger` |
+| Customer | `addresses`, `favorites`, `payment_methods`, `reviews`, `loyalty_ledger`, `loyalty_reward_coupons` |
 | Restaurant | `restaurants` |
 | Menu | `menu_categories`, `menu_items`, `menu_item_variations`, `menu_item_variation_options`, `menu_item_add_on_groups`, `menu_item_add_ons`, `menu_item_discounts` |
 | Promotions | `coupons` |
@@ -233,9 +242,12 @@ PATCH  /api/notifications/:id/read
 POST   /api/notifications/read-all
 GET    /api/notification-preferences
 PUT    /api/notification-preferences
+POST   /api/notification-preferences/test-whatsapp
+POST   /api/webhooks/vonage/inbound
+POST   /api/webhooks/vonage/status
 ```
 
-Order placement, restaurant acceptance, rider pickup, and delivery create notification events for the customer. Email deliveries are sent through the configured SMTP transport; SMS and push deliveries are recorded as queued channel work until a provider is configured. The notification center polls for new events every 30 seconds and exposes delivery-channel preferences for email, SMS, push, and real-time updates.
+Order placement, restaurant acceptance, rider pickup, and delivery create notification events for the customer. Email deliveries are sent through Mailpit/SMTP. WhatsApp deliveries use the Vonage Messages API sandbox; provider message IDs are stored in the delivery history. The notification center polls for new events every 30 seconds and exposes delivery-channel preferences for email, WhatsApp, push, and real-time updates.
 
 ### Customer menu and checkout (bearer access token)
 
@@ -246,7 +258,7 @@ GET  /api/coupons?restaurantId=
 POST /api/orders
 ```
 
-`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, and an optional `couponCode`. It does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide or restaurant-specific.
+`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, and an optional `couponCode`. It does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide, restaurant-specific, or a customer-owned RM2 loyalty reward. Each loyalty reward is unlocked at a 60-point milestone, works at any restaurant, and is redeemed only once.
 
 ### Restaurant owner (bearer access token, `RESTAURANT` role)
 
@@ -278,7 +290,7 @@ POST /api/rider/orders/:id/pickup
 POST /api/rider/orders/:id/deliver
 ```
 
-Pickup is limited to `READY` orders with no rider yet. Delivery credits loyalty (1 point per RM 1) once, using a unique ledger index per delivered order.
+Pickup is limited to `READY` orders with no rider yet. Delivery credits loyalty (1 point per RM 1) once, using a unique ledger index per delivered order. Every newly reached 60-point milestone creates a personal RM2 reward coupon without deducting points.
 
 ## Available scripts
 

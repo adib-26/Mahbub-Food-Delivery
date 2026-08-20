@@ -53,6 +53,8 @@ type Order = {
   id: string;
   status: string;
   totalCents: number;
+  discountCents?: number;
+  couponCode?: string | null;
   createdAt: string;
   restaurantId: string | null;
   restaurantName: string | null;
@@ -78,6 +80,8 @@ type Review = {
 };
 
 type LedgerEntry = { points: number; reason: string; orderId: string | null; createdAt: string };
+type LoyaltyReward = { code: string; thresholdPoints: number; valueCents: number; issuedAt: string };
+type LoyaltyData = { points: number; ledger: LedgerEntry[]; rewards: LoyaltyReward[] };
 
 const ringgit = new Intl.NumberFormat('ms-MY', { style: 'currency', currency: 'MYR' });
 
@@ -968,11 +972,13 @@ function cartLineUnitPrice(line: CartLine) {
 export function RestaurantMenuPanel() {
   const [restaurants, setRestaurants] = useState<Restaurant[] | null>(null);
   const [addresses, setAddresses] = useState<Address[] | null>(null);
+  const [loyaltyRewards, setLoyaltyRewards] = useState<LoyaltyReward[]>([]);
   const [selectedAddressId, setSelectedAddressId] = useState('');
   const [menu, setMenu] = useState<RestaurantMenu | null>(null);
   const [menuLoading, setMenuLoading] = useState(false);
   const [customizing, setCustomizing] = useState<PublicMenuItem | null>(null);
   const [cart, setCart] = useState<CartLine[]>([]);
+  const [couponCode, setCouponCode] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [placing, setPlacing] = useState(false);
@@ -987,11 +993,17 @@ export function RestaurantMenuPanel() {
         setSelectedAddressId(response.addresses.find((address) => address.is_default)?.id || response.addresses[0]?.id || '');
       })
       .catch((requestError) => setError(errorMessage(requestError)));
+    api<LoyaltyData>('/loyalty')
+      .then((response) => setLoyaltyRewards(response.rewards))
+      .catch((requestError) => setError(errorMessage(requestError)));
   }, []);
 
   async function openRestaurant(restaurant: Restaurant) {
     if (cart.length && menu?.restaurant.id !== restaurant.id && !window.confirm('Your cart belongs to another restaurant. Clear it and view this menu?')) return;
-    if (menu?.restaurant.id !== restaurant.id) setCart([]);
+    if (menu?.restaurant.id !== restaurant.id) {
+      setCart([]);
+      setCouponCode('');
+    }
     setError(''); setNotice(''); setMenuLoading(true);
     try {
       const response = await api<RestaurantMenu>(`/restaurants/${restaurant.id}/menu`);
@@ -1015,6 +1027,7 @@ export function RestaurantMenuPanel() {
       setError('Add a delivery address in Account → Addresses before placing this order.');
       return;
     }
+    const enteredCouponCode = couponCode.trim();
     setError(''); setNotice(''); setPlacing(true);
     try {
       const { order } = await api<{ order: Order }>('/orders', {
@@ -1022,10 +1035,13 @@ export function RestaurantMenuPanel() {
         body: JSON.stringify({
           items: cart.map((line) => ({ menuItemId: line.item.id, quantity: line.quantity, variationOptionIds: line.variationOptionIds, addOnIds: line.addOnIds })),
           addressId: selectedAddressId,
+          couponCode: enteredCouponCode || undefined,
         }),
       });
       setCart([]);
-      setNotice(`Order placed at ${menu.restaurant.name}. Order ${order.id.slice(0, 8).toUpperCase()} is pending confirmation.`);
+      setCouponCode('');
+      if (enteredCouponCode) setLoyaltyRewards((current) => current.filter((reward) => reward.code.toUpperCase() !== enteredCouponCode.toUpperCase()));
+      setNotice(`Order placed at ${menu.restaurant.name}. Order ${order.id.slice(0, 8).toUpperCase()} is pending confirmation.${order.discountCents ? ` ${formatMoney(order.discountCents)} discount applied.` : ''}`);
     } catch (requestError) { setError(errorMessage(requestError)); } finally { setPlacing(false); }
   }
 
@@ -1034,19 +1050,122 @@ export function RestaurantMenuPanel() {
     <InlineError message={error} />
     {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">{notice}</p>}
     {!menu ? (!restaurants ? <p className="text-slate-500">Loading restaurants…</p> : <div className="grid gap-4 md:grid-cols-2">{restaurants.map((restaurant) => <button key={restaurant.id} type="button" className="group overflow-hidden rounded-2xl border border-sage text-left transition hover:border-brand hover:shadow-sm" onClick={() => void openRestaurant(restaurant)}><div className="h-24 bg-gradient-to-br from-brand to-emerald-700">{restaurant.bannerUrl && <img src={restaurant.bannerUrl} alt="" className="h-full w-full object-cover" />}</div><div className="relative p-5"><div className="absolute -top-8 grid h-14 w-14 place-items-center overflow-hidden rounded-2xl border-4 border-white bg-sage font-black text-brand">{restaurant.logoUrl ? <img src={restaurant.logoUrl} alt="" className="h-full w-full object-cover" /> : restaurant.name.slice(0, 1)}</div><div className="ml-16"><p className="font-black group-hover:text-brand">{restaurant.name}</p><p className="mt-1 text-sm text-slate-500">{restaurantCuisine(restaurant)} · {restaurant.city}</p></div><div className="mt-4 flex flex-wrap gap-2 text-xs font-bold"><span className={`rounded-full px-2.5 py-1 ${restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{restaurant.status === 'OPEN' ? 'Open' : restaurant.status === 'BUSY' ? 'Busy' : 'Closed'}</span>{restaurant.minimumOrderCents !== undefined && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-600">Min. {formatMoney(restaurant.minimumOrderCents)}</span>}</div></div></button>)}</div>) : <div>
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><button type="button" className="text-sm font-bold text-brand hover:underline" onClick={() => { setMenu(null); setCart([]); setNotice(''); }}>← All restaurants</button><span className={`rounded-full px-3 py-1 text-xs font-bold ${menu.restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : menu.restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{menu.restaurant.status === 'OPEN' ? 'Open for orders' : menu.restaurant.status === 'BUSY' ? 'Busy — longer wait' : 'Closed'}</span></div>
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><button type="button" className="text-sm font-bold text-brand hover:underline" onClick={() => { setMenu(null); setCart([]); setCouponCode(''); setNotice(''); }}>← All restaurants</button><span className={`rounded-full px-3 py-1 text-xs font-bold ${menu.restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : menu.restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{menu.restaurant.status === 'OPEN' ? 'Open for orders' : menu.restaurant.status === 'BUSY' ? 'Busy — longer wait' : 'Closed'}</span></div>
       <div className="mb-6 grid gap-4 rounded-2xl border border-sage bg-cream p-4 sm:grid-cols-[minmax(0,1fr)_minmax(260px,340px)]"><div><p className="text-sm font-bold uppercase tracking-[.14em] text-brand">{restaurantCuisine(menu.restaurant)}</p>{menu.restaurant.description && <p className="mt-2 text-sm text-slate-600">{menu.restaurant.description}</p>}<p className="mt-2 text-sm font-semibold text-slate-500">Minimum order: {formatMoney(menu.restaurant.minimumOrderCents || 0)}</p></div><div><p className="mb-2 text-sm font-black text-ink">Business hours</p><RestaurantHours hours={menu.restaurant.businessHours} /></div></div>
-      {menuLoading ? <p className="py-10 text-center text-slate-500">Loading menu…</p> : <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]"><div className="space-y-7">{menu.categories.length === 0 ? <EmptyState>This restaurant has not published menu items yet.</EmptyState> : menu.categories.map((category) => <section key={category.id}><div className="mb-3"><h3 className="text-xl font-black">{category.name}</h3>{category.description && <p className="text-sm text-slate-500">{category.description}</p>}</div><div className="grid gap-3 sm:grid-cols-2">{category.items.map((item) => <button key={item.id} type="button" className="flex gap-3 rounded-2xl border border-sage p-3 text-left transition hover:border-brand hover:shadow-sm" onClick={() => setCustomizing(item)}><div className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1)}</div><div className="min-w-0 flex-1"><p className="font-bold">{item.name}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{item.description || 'Made fresh to order.'}</p><div className="mt-2 flex items-center gap-2"><span className="font-black text-brand">{formatMoney(item.currentPriceCents)}</span>{item.currentPriceCents < item.basePriceCents && <span className="text-xs text-slate-400 line-through">{formatMoney(item.basePriceCents)}</span>}</div><p className="mt-1 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min</p></div></button>)}</div></section>)}</div><CustomerCart cart={cart} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartTotal} placing={placing} onAddressChange={setSelectedAddressId} onUpdate={(key, quantity) => setCart((current) => quantity === 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity } : line))} onCheckout={() => void checkout()} /></div>}
+      {menuLoading ? <p className="py-10 text-center text-slate-500">Loading menu…</p> : <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]"><div className="space-y-7">{menu.categories.length === 0 ? <EmptyState>This restaurant has not published menu items yet.</EmptyState> : menu.categories.map((category) => <section key={category.id}><div className="mb-3"><h3 className="text-xl font-black">{category.name}</h3>{category.description && <p className="text-sm text-slate-500">{category.description}</p>}</div><div className="grid gap-3 sm:grid-cols-2">{category.items.map((item) => <button key={item.id} type="button" className="flex gap-3 rounded-2xl border border-sage p-3 text-left transition hover:border-brand hover:shadow-sm" onClick={() => setCustomizing(item)}><div className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1)}</div><div className="min-w-0 flex-1"><p className="font-bold">{item.name}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{item.description || 'Made fresh to order.'}</p><div className="mt-2 flex items-center gap-2"><span className="font-black text-brand">{formatMoney(item.currentPriceCents)}</span>{item.currentPriceCents < item.basePriceCents && <span className="text-xs text-slate-400 line-through">{formatMoney(item.basePriceCents)}</span>}</div><p className="mt-1 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min</p></div></button>)}</div></section>)}</div><CustomerCart cart={cart} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartTotal} couponCode={couponCode} loyaltyRewards={loyaltyRewards} placing={placing} onAddressChange={setSelectedAddressId} onCouponChange={setCouponCode} onUpdate={(key, quantity) => setCart((current) => quantity === 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity } : line))} onCheckout={() => void checkout()} /></div>}
     </div>}
     {customizing && <MenuItemCustomizer item={customizing} onClose={() => setCustomizing(null)} onAdd={addLine} />}
   </PanelShell>;
 }
 
-function CustomerCart({ cart, restaurant, addresses, selectedAddressId, totalCents, placing, onAddressChange, onUpdate, onCheckout }: { cart: CartLine[]; restaurant: Restaurant; addresses: Address[] | null; selectedAddressId: string; totalCents: number; placing: boolean; onAddressChange: (id: string) => void; onUpdate: (key: string, quantity: number) => void; onCheckout: () => void }) {
+function CustomerCart({
+  cart,
+  restaurant,
+  addresses,
+  selectedAddressId,
+  totalCents,
+  couponCode,
+  loyaltyRewards,
+  placing,
+  onAddressChange,
+  onCouponChange,
+  onUpdate,
+  onCheckout,
+}: {
+  cart: CartLine[];
+  restaurant: Restaurant;
+  addresses: Address[] | null;
+  selectedAddressId: string;
+  totalCents: number;
+  couponCode: string;
+  loyaltyRewards: LoyaltyReward[];
+  placing: boolean;
+  onAddressChange: (id: string) => void;
+  onCouponChange: (code: string) => void;
+  onUpdate: (key: string, quantity: number) => void;
+  onCheckout: () => void;
+}) {
   const canOrder = restaurant.status === 'OPEN' || restaurant.status === 'BUSY';
   const meetsMinimum = totalCents >= (restaurant.minimumOrderCents || 0);
   const canCheckout = canOrder && meetsMinimum && Boolean(selectedAddressId) && !placing;
-  return <aside className="h-fit rounded-2xl bg-ink p-5 text-white lg:sticky lg:top-5"><p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">Your order</p><h3 className="mt-1 text-xl font-black">Cart</h3>{cart.length === 0 ? <p className="mt-5 text-sm text-slate-300">Add items from the menu to begin your order.</p> : <div className="mt-5 space-y-4">{cart.map((line) => <div key={line.key} className="border-b border-white/10 pb-4"><div className="flex gap-3"><div className="min-w-0 flex-1"><p className="font-bold">{line.item.name}</p><p className="mt-1 text-xs text-slate-300">{[...line.variationOptionIds, ...line.addOnIds].map((id) => allItemOptions(line.item).find((option) => option.id === id)?.name).filter(Boolean).join(', ') || 'Standard'}</p></div><p className="font-bold">{formatMoney(cartLineUnitPrice(line) * line.quantity)}</p></div><div className="mt-3 flex items-center gap-3"><button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity - 1)}>−</button><span className="w-4 text-center text-sm font-bold">{line.quantity}</span><button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity + 1)}>+</button></div></div>)}<div className="flex items-center justify-between pt-1 text-lg font-black"><span>Total</span><span>{formatMoney(totalCents)}</span></div><p className="text-xs text-slate-300">Calculated from the live menu. The server confirms all prices at checkout.</p>{!meetsMinimum && <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Add {formatMoney((restaurant.minimumOrderCents || 0) - totalCents)} to reach the minimum order.</p>}{addresses && addresses.length > 0 ? <label className="block text-sm font-bold text-white">Delivery address<select className="field mt-2 !mb-0 bg-white text-ink" value={selectedAddressId} onChange={(event) => onAddressChange(event.target.value)}><option value="">Choose a saved address</option>{addresses.map((address) => <option key={address.id} value={address.id}>{address.label} · {address.line1}, {address.city}</option>)}</select></label> : addresses && addresses.length === 0 ? <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Add a delivery address in Account → Addresses before placing this order.</p> : <p className="text-xs text-slate-300">Loading your saved delivery addresses…</p>}<button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canCheckout} onClick={onCheckout}>{placing ? 'Placing order…' : !canOrder ? 'Restaurant is closed' : !selectedAddressId ? 'Choose a delivery address' : 'Place order'}</button></div>}</aside>;
+  const selectedLoyaltyReward = loyaltyRewards.find((reward) => reward.code.toUpperCase() === couponCode.trim().toUpperCase());
+  const estimatedDiscountCents = selectedLoyaltyReward ? Math.min(totalCents, selectedLoyaltyReward.valueCents) : 0;
+
+  return (
+    <aside className="h-fit rounded-2xl bg-ink p-5 text-white lg:sticky lg:top-5">
+      <p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">Your order</p>
+      <h3 className="mt-1 text-xl font-black">Cart</h3>
+      {cart.length === 0 ? (
+        <p className="mt-5 text-sm text-slate-300">Add items from the menu to begin your order.</p>
+      ) : (
+        <div className="mt-5 space-y-4">
+          {cart.map((line) => (
+            <div key={line.key} className="border-b border-white/10 pb-4">
+              <div className="flex gap-3">
+                <div className="min-w-0 flex-1">
+                  <p className="font-bold">{line.item.name}</p>
+                  <p className="mt-1 text-xs text-slate-300">
+                    {[...line.variationOptionIds, ...line.addOnIds]
+                      .map((id) => allItemOptions(line.item).find((option) => option.id === id)?.name)
+                      .filter(Boolean)
+                      .join(', ') || 'Standard'}
+                  </p>
+                </div>
+                <p className="font-bold">{formatMoney(cartLineUnitPrice(line) * line.quantity)}</p>
+              </div>
+              <div className="mt-3 flex items-center gap-3">
+                <button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity - 1)}>−</button>
+                <span className="w-4 text-center text-sm font-bold">{line.quantity}</span>
+                <button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity + 1)}>+</button>
+              </div>
+            </div>
+          ))}
+
+          <div className="space-y-1 pt-1">
+            {estimatedDiscountCents > 0 && <div className="flex items-center justify-between text-sm text-slate-300"><span>Subtotal</span><span>{formatMoney(totalCents)}</span></div>}
+            {estimatedDiscountCents > 0 && <div className="flex items-center justify-between text-sm font-semibold text-emerald-200"><span>RM2 loyalty reward</span><span>−{formatMoney(estimatedDiscountCents)}</span></div>}
+            <div className="flex items-center justify-between text-lg font-black"><span>Total</span><span>{formatMoney(totalCents - estimatedDiscountCents)}</span></div>
+          </div>
+          <p className="text-xs text-slate-300">Calculated from the live menu. The server confirms all prices and discounts at checkout.</p>
+
+          <label className="block text-sm font-bold text-white">
+            Coupon code
+            <input className="field mt-2 !mb-0 bg-white text-ink" value={couponCode} maxLength={40} autoCapitalize="characters" placeholder="Enter a coupon code" onChange={(event) => onCouponChange(event.target.value)} />
+          </label>
+          {loyaltyRewards.length > 0 && (
+            <div className="rounded-xl bg-emerald-300/15 p-3">
+              <p className="text-sm font-black text-emerald-100">Your RM2 loyalty coupons</p>
+              <p className="mt-1 text-xs text-slate-300">Every 60 points unlocks one coupon, valid at any restaurant.</p>
+              <div className="mt-3 space-y-2">
+                {loyaltyRewards.map((reward) => (
+                  <button key={reward.code} type="button" className={`w-full rounded-lg border px-3 py-2 text-left transition ${selectedLoyaltyReward?.code === reward.code ? 'border-emerald-200 bg-emerald-200/20' : 'border-white/15 hover:border-emerald-200/70'}`} onClick={() => onCouponChange(reward.code)}>
+                    <span className="block text-sm font-bold text-white">Use {formatMoney(reward.valueCents)} off</span>
+                    <span className="mt-0.5 block break-all text-[11px] font-semibold tracking-wide text-emerald-100">{reward.code}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {selectedLoyaltyReward && <p className="rounded-lg bg-emerald-300/15 p-3 text-xs font-semibold text-emerald-100">Your RM2 loyalty coupon is selected and will be used once this order is placed.</p>}
+          {!meetsMinimum && <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Add {formatMoney((restaurant.minimumOrderCents || 0) - totalCents)} to reach the minimum order.</p>}
+          {addresses && addresses.length > 0 ? (
+            <label className="block text-sm font-bold text-white">
+              Delivery address
+              <select className="field mt-2 !mb-0 bg-white text-ink" value={selectedAddressId} onChange={(event) => onAddressChange(event.target.value)}>
+                <option value="">Choose a saved address</option>
+                {addresses.map((address) => <option key={address.id} value={address.id}>{address.label} · {address.line1}, {address.city}</option>)}
+              </select>
+            </label>
+          ) : addresses && addresses.length === 0 ? (
+            <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Add a delivery address in Account → Addresses before placing this order.</p>
+          ) : (
+            <p className="text-xs text-slate-300">Loading your saved delivery addresses…</p>
+          )}
+          <button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canCheckout} onClick={onCheckout}>{placing ? 'Placing order…' : !canOrder ? 'Restaurant is closed' : !selectedAddressId ? 'Choose a delivery address' : 'Place order'}</button>
+        </div>
+      )}
+    </aside>
+  );
 }
 
 function MenuItemCustomizer({ item, onClose, onAdd }: { item: PublicMenuItem; onClose: () => void; onAdd: (line: Omit<CartLine, 'key'>) => void }) {
@@ -1487,17 +1606,17 @@ export function ReviewsPanel() {
 /* ----------------------------------- Loyalty ----------------------------------- */
 
 export function LoyaltyPanel() {
-  const [data, setData] = useState<{ points: number; ledger: LedgerEntry[] } | null>(null);
+  const [data, setData] = useState<LoyaltyData | null>(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    api<{ points: number; ledger: LedgerEntry[] }>('/loyalty')
+    api<LoyaltyData>('/loyalty')
       .then(setData)
       .catch((requestError) => setError(errorMessage(requestError)));
   }, []);
 
   return (
-    <PanelShell title="Loyalty points" subtitle="Earn 1 point for every RM 1 spent on orders.">
+    <PanelShell title="Loyalty points" subtitle="Earn 1 point for every RM 1 spent. Every 60 points unlocks a one-use RM2 coupon for any restaurant.">
       <InlineError message={error} />
       {!data ? (
         <p className="text-slate-500">Loading…</p>
@@ -1508,6 +1627,28 @@ export function LoyaltyPanel() {
             <p className="mt-2 text-5xl font-black">{data.points}</p>
             <p className="mt-1 text-sm text-emerald-100">points</p>
           </div>
+          <section className="mb-6 rounded-2xl border border-emerald-100 bg-emerald-50 p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-sm font-black text-emerald-950">Your RM2 loyalty coupons</p>
+                <p className="mt-1 text-sm text-emerald-800">Use one coupon at checkout with any restaurant. Your points stay in your balance.</p>
+              </div>
+              <span className="rounded-full bg-white px-3 py-1 text-sm font-black text-emerald-800">{data.rewards.length} available</span>
+            </div>
+            {data.rewards.length === 0 ? (
+              <p className="mt-4 rounded-xl bg-white/80 p-3 text-sm text-emerald-900">Keep earning — your first RM2 coupon appears as soon as you reach 60 points.</p>
+            ) : (
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                {data.rewards.map((reward) => (
+                  <div key={reward.code} className="rounded-xl bg-white p-4 shadow-sm">
+                    <p className="font-black text-emerald-900">{formatMoney(reward.valueCents)} off any restaurant</p>
+                    <p className="mt-1 text-xs font-semibold text-slate-500">Unlocked at {reward.thresholdPoints} points</p>
+                    <code className="mt-3 block break-all rounded-lg bg-cream px-3 py-2 text-xs font-bold text-ink">{reward.code}</code>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
           {data.ledger.length === 0 ? (
             <EmptyState>No loyalty activity yet. Points appear here when you order.</EmptyState>
           ) : (

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from './api';
 
 type Category = 'ORDER_UPDATE' | 'PROMOTION' | 'OPERATIONAL';
-type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'PROMOTION' | 'LOW_INVENTORY';
+type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'ORDER_CANCELLED' | 'PROMOTION';
 
 type NotificationRecord = {
   id: string;
@@ -40,8 +40,8 @@ const typeMeta: Record<NotificationType, { label: string; description: string; i
   ORDER_ACCEPTED: { label: 'Order accepted', description: 'The kitchen has accepted an order', icon: '✓', tone: 'bg-emerald-100 text-emerald-700' },
   RIDER_ASSIGNED: { label: 'Rider assigned', description: 'A rider is on the way', icon: '⌁', tone: 'bg-violet-100 text-violet-700' },
   DELIVERED: { label: 'Delivered', description: 'The order reached its destination', icon: '●', tone: 'bg-emerald-100 text-emerald-700' },
+  ORDER_CANCELLED: { label: 'Order cancelled', description: 'The order was cancelled', icon: '×', tone: 'bg-rose-100 text-rose-700' },
   PROMOTION: { label: 'Promotion', description: 'A timely offer or campaign', icon: '%', tone: 'bg-amber-100 text-amber-700' },
-  LOW_INVENTORY: { label: 'Low inventory', description: 'An item needs an inventory check', icon: '!', tone: 'bg-rose-100 text-rose-700' },
 };
 
 function errorMessage(error: unknown) {
@@ -75,10 +75,13 @@ export function NotificationsPanel() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [preferences, setPreferences] = useState<Preferences>(initialPreferences);
   const [phone, setPhone] = useState<string | null>(null);
+  const [phoneDraft, setPhoneDraft] = useState('');
+  const [whatsappConfigured, setWhatsappConfigured] = useState(false);
   const [filter, setFilter] = useState<'ALL' | Category>('ALL');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
   const [pushPermission, setPushPermission] = useState<NotificationPermission>(() => typeof window !== 'undefined' && 'Notification' in window ? window.Notification.permission : 'default');
 
@@ -92,13 +95,15 @@ export function NotificationsPanel() {
     let mounted = true;
     Promise.all([
       api<{ notifications: NotificationRecord[]; unreadCount: number }>('/notifications'),
-      api<{ preferences: Preferences; phone: string | null }>('/notification-preferences'),
+      api<{ preferences: Preferences; phone: string | null; whatsappConfigured?: boolean }>('/notification-preferences'),
     ]).then(([notificationResponse, preferenceResponse]) => {
       if (!mounted) return;
       setNotifications(notificationResponse.notifications);
       setUnreadCount(notificationResponse.unreadCount);
       setPreferences(preferenceResponse.preferences);
       setPhone(preferenceResponse.phone);
+      setPhoneDraft(preferenceResponse.phone || '');
+      setWhatsappConfigured(Boolean(preferenceResponse.whatsappConfigured));
     }).catch((requestError) => mounted && setError(errorMessage(requestError))).finally(() => mounted && setLoading(false));
     const interval = window.setInterval(() => void loadNotifications().catch(() => undefined), 30000);
     return () => { mounted = false; window.clearInterval(interval); };
@@ -123,10 +128,28 @@ export function NotificationsPanel() {
   async function savePreferences() {
     setSaving(true); setSaved(false); setError('');
     try {
-      const response = await api<{ preferences: Preferences }>('/notification-preferences', { method: 'PUT', body: JSON.stringify(preferences) });
-      setPreferences(response.preferences); setSaved(true); window.setTimeout(() => setSaved(false), 2400);
+      const response = await api<{ preferences: Preferences; phone: string | null; whatsappConfigured?: boolean }>('/notification-preferences', {
+        method: 'PUT',
+        body: JSON.stringify({ ...preferences, phone: phoneDraft.trim() || null }),
+      });
+      setPreferences(response.preferences);
+      setPhone(response.phone);
+      setPhoneDraft(response.phone || '');
+      setWhatsappConfigured(Boolean(response.whatsappConfigured));
+      setSaved(true);
+      window.setTimeout(() => setSaved(false), 2400);
     } catch (requestError) { setError(errorMessage(requestError)); }
     finally { setSaving(false); }
+  }
+
+  async function sendTestWhatsApp() {
+    setTesting(true); setError('');
+    try {
+      await api('/notification-preferences/test-whatsapp', { method: 'POST', body: JSON.stringify({}) });
+      setSaved(true);
+      window.setTimeout(() => setSaved(false), 2400);
+    } catch (requestError) { setError(errorMessage(requestError)); }
+    finally { setTesting(false); }
   }
 
   async function enablePush() {
@@ -141,7 +164,7 @@ export function NotificationsPanel() {
 
   const channels: Array<{ key: keyof Preferences; label: string; description: string; icon: string; available: boolean }> = [
     { key: 'emailEnabled', label: 'Email', description: 'Order receipts and important updates', icon: '✉', available: true },
-    { key: 'smsEnabled', label: 'SMS', description: phone ? `Fast alerts to ${phone}` : 'Add a phone number to activate SMS', icon: '⌁', available: Boolean(phone) },
+    { key: 'smsEnabled', label: 'WhatsApp', description: phone ? `Order alerts to ${phone}` : 'Add your WhatsApp number to activate alerts', icon: '⌁', available: Boolean(phoneDraft.trim() || phone) },
     { key: 'pushEnabled', label: 'Push notifications', description: 'Instant alerts on this device', icon: '◉', available: true },
     { key: 'realtimeEnabled', label: 'Real-time feed', description: 'Updates appear in your account automatically', icon: '↯', available: true },
   ];
@@ -155,7 +178,29 @@ export function NotificationsPanel() {
     <InlineError message={error} />
     <section className="rounded-2xl bg-white p-5 shadow-sm sm:p-6"><div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"><div><h3 className="text-xl font-black">Recent activity</h3><p className="mt-1 text-sm text-slate-500">A single timeline across every notification channel.</p></div><div className="flex gap-1 rounded-xl bg-cream p-1" role="tablist" aria-label="Notification filters">{([['ALL', 'All'], ['ORDER_UPDATE', 'Orders'], ['PROMOTION', 'Promotions'], ['OPERATIONAL', 'Alerts']] as const).map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={filter === value} className={`rounded-lg px-3 py-2 text-xs font-bold transition ${filter === value ? 'bg-white text-brand shadow-sm' : 'text-slate-500 hover:text-ink'}`} onClick={() => setFilter(value)}>{label}</button>)}</div></div><div className="mt-5">{loading ? <p className="py-8 text-center text-sm text-slate-500">Loading your notification feed…</p> : filtered.length === 0 ? <div className="rounded-2xl border border-dashed border-slate-200 bg-cream px-5 py-8 text-center"><p className="font-bold text-ink">You’re all caught up</p><p className="mt-1 text-sm text-slate-500">New order activity and offers will appear here automatically.</p></div> : <div className="divide-y divide-slate-100">{filtered.map((notification) => <article key={notification.id} className={`flex gap-4 py-4 first:pt-0 last:pb-0 ${notification.readAt ? 'opacity-75' : ''}`}><Glyph type={notification.type} /><div className="min-w-0 flex-1"><div className="flex flex-wrap items-start justify-between gap-2"><div><div className="flex items-center gap-2"><h4 className="font-black">{notification.title}</h4>{!notification.readAt && <span className="h-2 w-2 rounded-full bg-brand" aria-label="Unread" />}</div><p className="mt-1 text-sm leading-6 text-slate-600">{notification.message}</p></div><time className="shrink-0 text-xs font-semibold text-slate-400">{relativeTime(notification.createdAt)}</time></div><div className="mt-3 flex flex-wrap items-center gap-2"><span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">{typeMeta[notification.type].label}</span>{notification.orderId && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-500">Order {notification.orderId.slice(0, 8).toUpperCase()}</span>}{!notification.readAt && <button type="button" className="text-xs font-bold text-brand hover:underline" onClick={() => void markRead(notification.id)}>Mark read</button>}</div></div></article>)}</div>}</div></section>
 
-    <section className="rounded-2xl bg-white p-5 shadow-sm sm:p-6"><div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"><div><h3 className="text-xl font-black">Delivery channels</h3><p className="mt-1 text-sm text-slate-500">Choose where Mahbub should reach you.</p></div><button type="button" className="rounded-xl bg-brand px-4 py-2.5 text-sm font-bold text-white transition hover:bg-emerald-800 disabled:opacity-60" disabled={saving} onClick={() => void savePreferences()}>{saving ? 'Saving…' : saved ? 'Saved ✓' : 'Save preferences'}</button></div><div className="mt-5 grid gap-3 sm:grid-cols-2">{channels.map((channel) => <div key={channel.key} className={`flex items-center gap-3 rounded-2xl border p-4 transition ${preferences[channel.key] ? 'border-sage bg-sage/30' : 'border-slate-200'}`}><span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-white text-lg font-black text-brand shadow-sm">{channel.icon}</span><div className="min-w-0 flex-1"><p className="font-bold">{channel.label}</p><p className="mt-0.5 text-xs leading-5 text-slate-500">{channel.description}</p></div><Toggle checked={channel.available && Boolean(preferences[channel.key])} onChange={(value) => channel.available && setPreference(channel.key, value)} label={`Toggle ${channel.label}`} disabled={!channel.available} /></div>)}</div>{preferences.pushEnabled && pushPermission !== 'granted' && <div className="mt-4 flex flex-col justify-between gap-3 rounded-2xl bg-violet-50 p-4 sm:flex-row sm:items-center"><div><p className="text-sm font-bold text-violet-950">Enable browser permission for push</p><p className="mt-1 text-xs text-violet-800">Mahbub can show an alert even when this tab is in the background.</p></div><button type="button" className="rounded-xl bg-violet-700 px-4 py-2 text-sm font-bold text-white hover:bg-violet-800" onClick={() => void enablePush()}>{pushPermission === 'denied' ? 'Review browser settings' : 'Enable push'}</button></div>}<div className="mt-7 border-t border-slate-100 pt-5"><p className="text-sm font-black">Notification topics</p><div className="mt-3 grid gap-3 sm:grid-cols-3">{([['orderUpdatesEnabled', 'Order updates', 'Accepted, rider assigned, delivered'], ['promotionsEnabled', 'Promotions', 'Deals tailored to your tastes'], ['operationalAlertsEnabled', 'Service alerts', 'Important account and system notices']] as const).map(([key, label, description]) => <label key={key} className="flex cursor-pointer gap-3 rounded-xl border border-slate-200 p-3 hover:border-brand"><input className="mt-1" type="checkbox" checked={preferences[key]} onChange={(event) => setPreference(key, event.target.checked)} /><span><span className="block text-sm font-bold">{label}</span><span className="mt-1 block text-xs leading-5 text-slate-500">{description}</span></span></label>)}</div></div></section>
+    <section className="rounded-2xl bg-white p-5 shadow-sm sm:p-6">
+      <form onSubmit={(event) => { event.preventDefault(); void savePreferences(); }}>
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <div>
+            <h3 className="text-xl font-black">Delivery channels</h3>
+            <p className="mt-1 text-sm text-slate-500">Choose where Mahbub should reach you.</p>
+          </div>
+          <button type="submit" className="rounded-xl bg-brand px-4 py-2.5 text-sm font-bold text-white transition hover:bg-emerald-800 disabled:opacity-60" disabled={saving}>{saving ? 'Saving…' : saved ? 'Saved ✓' : 'Save preferences'}</button>
+        </div>
+        <div className="mt-5 rounded-2xl border border-sage bg-sage/20 p-4">
+          <label className="block text-sm font-bold text-slate-700" htmlFor="whatsapp-number">WhatsApp number</label>
+          <input id="whatsapp-number" name="tel" className="field mt-1.5 !mb-0" type="tel" inputMode="tel" autoComplete="tel" placeholder="+60 12 345 6789" minLength={8} maxLength={30} value={phoneDraft} onChange={(event) => { setPhoneDraft(event.target.value); if (!event.target.value.trim()) setPreference('smsEnabled', false); }} />
+          <p className="mt-2 text-xs leading-5 text-slate-500">Use the same number you allow-listed in the Vonage WhatsApp sandbox. Malaysian numbers without a country code are saved as +60.</p>
+          {!whatsappConfigured && <p className="mt-2 text-xs font-semibold text-amber-800">WhatsApp sending needs <code>VONAGE_API_KEY</code> and <code>VONAGE_API_SECRET</code> in your local <code>.env</code>. That file stays on this machine and is not pushed to GitHub.</p>}
+          <div className="mt-3">
+            <button type="button" className="rounded-xl border border-brand px-3 py-2 text-sm font-bold text-brand hover:bg-white disabled:opacity-50" disabled={testing || saving || !phone || !whatsappConfigured} onClick={() => void sendTestWhatsApp()}>{testing ? 'Sending…' : 'Send test WhatsApp'}</button>
+          </div>
+        </div>
+        <div className="mt-5 grid gap-3 sm:grid-cols-2">{channels.map((channel) => <div key={channel.key} className={`flex items-center gap-3 rounded-2xl border p-4 transition ${preferences[channel.key] ? 'border-sage bg-sage/30' : 'border-slate-200'}`}><span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-white text-lg font-black text-brand shadow-sm">{channel.icon}</span><div className="min-w-0 flex-1"><p className="font-bold">{channel.label}</p><p className="mt-0.5 text-xs leading-5 text-slate-500">{channel.description}</p></div><Toggle checked={channel.available && Boolean(preferences[channel.key])} onChange={(value) => channel.available && setPreference(channel.key, value)} label={`Toggle ${channel.label}`} disabled={!channel.available} /></div>)}</div>
+        {preferences.pushEnabled && pushPermission !== 'granted' && <div className="mt-4 flex flex-col justify-between gap-3 rounded-2xl bg-violet-50 p-4 sm:flex-row sm:items-center"><div><p className="text-sm font-bold text-violet-950">Enable browser permission for push</p><p className="mt-1 text-xs text-violet-800">Mahbub can show an alert even when this tab is in the background.</p></div><button type="button" className="rounded-xl bg-violet-700 px-4 py-2 text-sm font-bold text-white hover:bg-violet-800" onClick={() => void enablePush()}>{pushPermission === 'denied' ? 'Review browser settings' : 'Enable push'}</button></div>}
+        <div className="mt-7 border-t border-slate-100 pt-5"><p className="text-sm font-black">Notification topics</p><div className="mt-3 grid gap-3 sm:grid-cols-3">{([['orderUpdatesEnabled', 'Order updates', 'Accepted, rider assigned, delivered'], ['promotionsEnabled', 'Promotions', 'Deals tailored to your tastes'], ['operationalAlertsEnabled', 'Service alerts', 'Important account and system notices']] as const).map(([key, label, description]) => <label key={key} className="flex cursor-pointer gap-3 rounded-xl border border-slate-200 p-3 hover:border-brand"><input className="mt-1" type="checkbox" checked={preferences[key]} onChange={(event) => setPreference(key, event.target.checked)} /><span><span className="block text-sm font-bold">{label}</span><span className="mt-1 block text-xs leading-5 text-slate-500">{description}</span></span></label>)}</div></div>
+      </form>
+    </section>
 
     <section className="rounded-2xl border border-sage bg-white p-5 shadow-sm sm:p-6"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Built for the whole operation</p><h3 className="mt-1 text-xl font-black">Notification types</h3><p className="mt-1 text-sm text-slate-500">Each event is routed to the right audience and channel with a clear delivery history.</p></div><div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{(Object.keys(typeMeta) as NotificationType[]).map((type) => <div key={type} className="flex gap-3 rounded-2xl bg-cream p-4"><Glyph type={type} /><div><p className="text-sm font-black">{typeMeta[type].label}</p><p className="mt-1 text-xs leading-5 text-slate-500">{typeMeta[type].description}</p></div></div>)}</div></section>
   </div>;

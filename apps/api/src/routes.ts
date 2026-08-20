@@ -6,6 +6,7 @@ import { auth, hashPassword, hashToken, issueTokens, randomToken, verifyPassword
 import { pool, tx } from './db';
 import { geocodeAddress, GeocodeLookupError, reverseGeocode } from './geocode';
 import { sendLink, sendNotificationEmail } from './mailer';
+import { isWhatsAppConfigured, sendNotificationWhatsApp, toStoredPhone, WhatsAppConfigError, WhatsAppDeliveryError } from './whatsapp';
 
 export const router = Router();
 
@@ -104,6 +105,32 @@ const restaurantOrderActionSchema = z.object({
 type CheckoutLine = z.infer<typeof checkoutSchema>['items'][number];
 class OrderValidationError extends Error {}
 
+const loyaltyPointsPerReward = 60;
+const loyaltyRewardValueCents = 200;
+type LoyaltyRewardCoupon = {
+  code: string;
+  thresholdPoints: number;
+  valueCents: number;
+  issuedAt: Date;
+};
+
+async function ensureLoyaltyRewardCoupons(client: PoolClient, userId: string) {
+  const rewards = await client.query<LoyaltyRewardCoupon>(
+    `INSERT INTO loyalty_reward_coupons(user_id, code, threshold_points, value_cents)
+     SELECT u.id,
+            'LOYALTY-' || UPPER(MD5(u.id::text || ':' || milestone.threshold_points::text)),
+            milestone.threshold_points,
+            $2
+     FROM users u
+     CROSS JOIN LATERAL generate_series($1, (u.loyalty_points / $1) * $1, $1) AS milestone(threshold_points)
+     WHERE u.id=$3
+     ON CONFLICT (user_id, threshold_points) DO NOTHING
+     RETURNING code, threshold_points AS "thresholdPoints", value_cents AS "valueCents", issued_at AS "issuedAt"`,
+    [loyaltyPointsPerReward, loyaltyRewardValueCents, userId],
+  );
+  return rewards.rows;
+}
+
 async function ownedRestaurantId(userId: string, requestedRestaurantId?: string) {
   if (requestedRestaurantId) {
     return (await pool.query<{ id: string }>('SELECT id FROM restaurants WHERE id=$1 AND owner_user_id=$2', [requestedRestaurantId, userId])).rows[0]?.id;
@@ -123,7 +150,8 @@ async function addOrderStatusEvent(client: PoolClient, orderId: string, status: 
 }
 
 export async function expireStalePendingOrders() {
-  return tx(async (client) => {
+  const result = await tx(async (client) => {
+    const notificationIds: string[] = [];
     const expired = await client.query<{ id: string }>(
       `UPDATE orders
        SET status='CANCELLED', updated_at=now()
@@ -140,12 +168,16 @@ export async function expireStalePendingOrders() {
         undefined,
         `Automatically cancelled because the restaurant did not respond within ${pendingOrderExpiryHours} hour${pendingOrderExpiryHours === 1 ? '' : 's'}.`,
       );
+      const notificationId = await queueOrderNotification(client, order.id, 'ORDER_CANCELLED');
+      if (notificationId) notificationIds.push(notificationId);
     }
-    return expired.rowCount || 0;
+    return { count: expired.rowCount || 0, notificationIds };
   });
+  for (const notificationId of result.notificationIds) void dispatchNotification(notificationId);
+  return result.count;
 }
 
-type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'PROMOTION' | 'LOW_INVENTORY';
+type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'ORDER_CANCELLED' | 'PROMOTION';
 type NotificationCategory = 'ORDER_UPDATE' | 'PROMOTION' | 'OPERATIONAL';
 
 const notificationCategoryFor: Record<NotificationType, NotificationCategory> = {
@@ -153,8 +185,8 @@ const notificationCategoryFor: Record<NotificationType, NotificationCategory> = 
   ORDER_ACCEPTED: 'ORDER_UPDATE',
   RIDER_ASSIGNED: 'ORDER_UPDATE',
   DELIVERED: 'ORDER_UPDATE',
+  ORDER_CANCELLED: 'ORDER_UPDATE',
   PROMOTION: 'PROMOTION',
-  LOW_INVENTORY: 'OPERATIONAL',
 };
 
 async function queueUserNotification(
@@ -169,23 +201,27 @@ async function queueUserNotification(
       [input.userId, input.type, category, input.title, input.message, input.orderId || null, JSON.stringify(input.metadata || {})],
     )
   ).rows[0];
-  const preferences = (
-    await client.query<{
-      email_enabled: boolean;
-      sms_enabled: boolean;
-      push_enabled: boolean;
-      realtime_enabled: boolean;
-      order_updates_enabled: boolean;
-      promotions_enabled: boolean;
-      operational_alerts_enabled: boolean;
-    }>(
-      `INSERT INTO notification_preferences(user_id) VALUES($1)
-       ON CONFLICT (user_id) DO UPDATE SET user_id=EXCLUDED.user_id
-       RETURNING email_enabled, sms_enabled, push_enabled, realtime_enabled,
-                 order_updates_enabled, promotions_enabled, operational_alerts_enabled`,
-      [input.userId],
-    )
-  ).rows[0];
+  await client.query(
+    `INSERT INTO notification_preferences(user_id) VALUES($1)
+     ON CONFLICT (user_id) DO UPDATE SET user_id=EXCLUDED.user_id`,
+    [input.userId],
+  );
+  const preferences = (await client.query<{
+    email_enabled: boolean;
+    sms_enabled: boolean;
+    phone: string | null;
+    push_enabled: boolean;
+    realtime_enabled: boolean;
+    order_updates_enabled: boolean;
+    promotions_enabled: boolean;
+    operational_alerts_enabled: boolean;
+  }>(
+    `SELECT p.email_enabled, p.sms_enabled, u.phone, p.push_enabled, p.realtime_enabled,
+            p.order_updates_enabled, p.promotions_enabled, p.operational_alerts_enabled
+     FROM notification_preferences p JOIN users u ON u.id=p.user_id
+     WHERE p.user_id=$1`,
+    [input.userId],
+  )).rows[0];
   const categoryEnabled = category === 'ORDER_UPDATE'
     ? preferences.order_updates_enabled
     : category === 'PROMOTION'
@@ -193,7 +229,7 @@ async function queueUserNotification(
       : preferences.operational_alerts_enabled;
   const channels: Array<{ name: 'EMAIL' | 'SMS' | 'PUSH' | 'REALTIME'; enabled: boolean; status: 'QUEUED' | 'DELIVERED' | 'SKIPPED' }> = [
     { name: 'EMAIL', enabled: categoryEnabled && preferences.email_enabled, status: 'QUEUED' },
-    { name: 'SMS', enabled: categoryEnabled && preferences.sms_enabled, status: 'QUEUED' },
+    { name: 'SMS', enabled: categoryEnabled && preferences.sms_enabled && Boolean(preferences.phone), status: 'QUEUED' },
     { name: 'PUSH', enabled: categoryEnabled && preferences.push_enabled, status: 'QUEUED' },
     { name: 'REALTIME', enabled: categoryEnabled && preferences.realtime_enabled, status: 'DELIVERED' },
   ];
@@ -235,7 +271,43 @@ async function dispatchNotificationEmail(notificationId: string) {
   }
 }
 
-async function queueOrderNotification(client: PoolClient, orderId: string, type: NotificationType, actorUserId?: string) {
+async function dispatchNotificationSms(notificationId: string) {
+  const record = (
+    await pool.query<{ phone: string; title: string; message: string }>(
+      `SELECT u.phone, n.title, n.message
+       FROM notifications n JOIN users u ON u.id=n.user_id
+       JOIN notification_deliveries d ON d.notification_id=n.id
+       WHERE n.id=$1 AND d.channel='SMS' AND d.status='QUEUED' AND u.phone IS NOT NULL`,
+      [notificationId],
+    )
+  ).rows[0];
+  if (!record) return;
+  try {
+    const result = await sendNotificationWhatsApp(record.phone, record.title, record.message);
+    await pool.query(
+      `UPDATE notification_deliveries
+       SET status='SENT', provider_message_id=$2, delivered_at=now()
+       WHERE notification_id=$1 AND channel='SMS' AND status='QUEUED'`,
+      [notificationId, result.messageId],
+    );
+  } catch (error) {
+    console.error('Notification WhatsApp delivery failed', error);
+    await pool.query(
+      `UPDATE notification_deliveries SET status='FAILED', error_message=$2
+       WHERE notification_id=$1 AND channel='SMS' AND status='QUEUED'`,
+      [notificationId, error instanceof Error ? error.message : 'WhatsApp delivery failed'],
+    );
+  }
+}
+
+async function dispatchNotification(notificationId: string) {
+  await Promise.allSettled([
+    dispatchNotificationEmail(notificationId),
+    dispatchNotificationSms(notificationId),
+  ]);
+}
+
+async function queueOrderNotification(client: PoolClient, orderId: string, type: NotificationType, actorUserId?: string, cancellationReason?: string) {
   const order = (
     await client.query<{ user_id: string; restaurant_name: string; actor_name: string | null }>(
       `SELECT o.user_id, COALESCE(r.name, 'Your restaurant') AS restaurant_name,
@@ -253,10 +325,71 @@ async function queueOrderNotification(client: PoolClient, orderId: string, type:
     ORDER_ACCEPTED: { title: 'Order accepted', message: `${order.restaurant_name} accepted your order and the kitchen is getting started.` },
     RIDER_ASSIGNED: { title: 'Rider assigned', message: `${order.actor_name || 'A rider'} is on the way with your order from ${order.restaurant_name}.` },
     DELIVERED: { title: 'Order delivered', message: `Your order from ${order.restaurant_name} was delivered. Enjoy your meal!` },
+    ORDER_CANCELLED: {
+      title: 'Order cancelled',
+      message: cancellationReason
+        ? `Your order from ${order.restaurant_name} was cancelled. ${cancellationReason}`
+        : `Your order from ${order.restaurant_name} was cancelled. Please try another restaurant.`,
+    },
     PROMOTION: { title: 'New promotion for you', message: 'A fresh Mahbub offer is waiting for your next meal.' },
-    LOW_INVENTORY: { title: 'Low inventory alert', message: `${order.restaurant_name} has an item that needs attention.` },
   };
   return queueUserNotification(client, { userId: order.user_id, type, orderId, title: copy[type].title, message: copy[type].message });
+}
+
+type StoredMenuDiscount = {
+  discount_type: 'PERCENTAGE' | 'FIXED_AMOUNT';
+  value: number;
+  starts_at: Date;
+  ends_at: Date | null;
+  is_active: boolean;
+};
+
+function shouldNotifyPromotion(previous: StoredMenuDiscount | undefined, next: MenuItemInput['discount']) {
+  if (!next?.isActive || (next.endsAt && new Date(next.endsAt) <= new Date())) return false;
+  if (!previous) return true;
+  return previous.discount_type !== next.discountType
+    || Number(previous.value) !== next.value
+    || previous.is_active !== next.isActive
+    || previous.starts_at.getTime() !== new Date(next.startsAt).getTime()
+    || (previous.ends_at?.getTime() ?? null) !== (next.endsAt ? new Date(next.endsAt).getTime() : null);
+}
+
+async function queueRestaurantPromotionNotifications(
+  client: PoolClient,
+  input: { restaurantId: string; menuItemId: string; itemName: string; discount: NonNullable<MenuItemInput['discount']> },
+) {
+  const restaurant = (
+    await client.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [input.restaurantId])
+  ).rows[0];
+  if (!restaurant) return [];
+  const recipients = await client.query<{ id: string }>("SELECT id FROM users WHERE role='CUSTOMER' ORDER BY created_at");
+  const offer = input.discount.discountType === 'PERCENTAGE'
+    ? `${input.discount.value}% off ${input.itemName}`
+    : `RM ${(input.discount.value / 100).toFixed(2)} off ${input.itemName}`;
+  const startsSoon = new Date(input.discount.startsAt) > new Date();
+  const title = `New offer at ${restaurant.name}`;
+  const message = startsSoon
+    ? `${restaurant.name} has a new offer: ${offer}. It starts soon.`
+    : `${restaurant.name} has a new offer: ${offer}.`;
+  const notificationIds: string[] = [];
+  for (const recipient of recipients.rows) {
+    const notificationId = await queueUserNotification(client, {
+      userId: recipient.id,
+      type: 'PROMOTION',
+      title,
+      message,
+      metadata: {
+        restaurantId: input.restaurantId,
+        menuItemId: input.menuItemId,
+        discountType: input.discount.discountType,
+        discountValue: input.discount.value,
+        startsAt: input.discount.startsAt,
+        endsAt: input.discount.endsAt || null,
+      },
+    });
+    notificationIds.push(notificationId);
+  }
+  return notificationIds;
 }
 
 async function writeMenuItemConfiguration(client: PoolClient, menuItemId: string, body: MenuItemInput) {
@@ -357,6 +490,7 @@ router.post('/auth/register', async (req, res, next) => {
         role: z.enum(['CUSTOMER', 'RESTAURANT', 'RIDER']).default('CUSTOMER'),
       })
       .parse(req.body);
+    const phone = body.phone ? toStoredPhone(body.phone) : null;
 
     const exists = await pool.query('SELECT 1 FROM users WHERE email=$1', [body.email]);
     if (exists.rowCount) return res.status(409).json({ error: 'Email already registered' });
@@ -367,7 +501,7 @@ router.post('/auth/register', async (req, res, next) => {
          VALUES($1, $2, $3, $4, $5)
          RETURNING id, email, full_name AS "fullName", phone,
                    role, loyalty_points AS "loyaltyPoints", email_verified_at AS "emailVerifiedAt"`,
-        [body.email, await hashPassword(body.password), body.fullName, body.phone || null, body.role],
+        [body.email, await hashPassword(body.password), body.fullName, phone, body.role],
       )
     ).rows[0];
 
@@ -377,6 +511,7 @@ router.post('/auth/register', async (req, res, next) => {
       message: 'Registration successful. Check your email to verify your account.',
     });
   } catch (error) {
+    if (error instanceof WhatsAppDeliveryError) return res.status(400).json({ error: error.message });
     next(error);
   }
 });
@@ -646,7 +781,7 @@ router.get('/notification-preferences', auth, async (req, res, next) => {
       )
     ).rows[0];
     const user = (await pool.query('SELECT phone FROM users WHERE id=$1', [req.userId])).rows[0];
-    return res.json({ preferences, phone: user?.phone || null });
+    return res.json({ preferences, phone: user?.phone || null, whatsappConfigured: isWhatsAppConfigured() });
   } catch (error) {
     next(error);
   }
@@ -662,7 +797,25 @@ router.put('/notification-preferences', auth, async (req, res, next) => {
       orderUpdatesEnabled: z.boolean(),
       promotionsEnabled: z.boolean(),
       operationalAlertsEnabled: z.boolean(),
+      phone: z.string().trim().max(30).nullable().optional(),
     }).parse(req.body);
+    const phone = body.phone === undefined
+      ? undefined
+      : body.phone
+        ? toStoredPhone(body.phone)
+        : null;
+    if (body.smsEnabled && phone === null) {
+      return res.status(400).json({ error: 'Add a WhatsApp number before enabling WhatsApp alerts.' });
+    }
+    if (phone !== undefined) {
+      await pool.query('UPDATE users SET phone=$1, updated_at=now() WHERE id=$2', [phone, req.userId]);
+    }
+    const storedPhone = phone !== undefined
+      ? phone
+      : ((await pool.query('SELECT phone FROM users WHERE id=$1', [req.userId])).rows[0]?.phone as string | null);
+    if (body.smsEnabled && !storedPhone) {
+      return res.status(400).json({ error: 'Add a WhatsApp number before enabling WhatsApp alerts.' });
+    }
     const preferences = (
       await pool.query(
         `INSERT INTO notification_preferences(
@@ -679,10 +832,42 @@ router.put('/notification-preferences', auth, async (req, res, next) => {
         [req.userId, body.emailEnabled, body.smsEnabled, body.pushEnabled, body.realtimeEnabled, body.orderUpdatesEnabled, body.promotionsEnabled, body.operationalAlertsEnabled],
       )
     ).rows[0];
-    return res.json({ preferences });
+    return res.json({ preferences, phone: storedPhone || null, whatsappConfigured: isWhatsAppConfigured() });
   } catch (error) {
+    if (error instanceof WhatsAppDeliveryError) return res.status(400).json({ error: error.message });
     next(error);
   }
+});
+
+router.post('/notification-preferences/test-whatsapp', auth, async (req, res, next) => {
+  try {
+    const user = (await pool.query('SELECT phone FROM users WHERE id=$1', [req.userId])).rows[0];
+    if (!user?.phone) return res.status(400).json({ error: 'Save a WhatsApp number first.' });
+    const result = await sendNotificationWhatsApp(
+      user.phone,
+      'WhatsApp connected',
+      'Mahbub can send order updates to this WhatsApp number from the Vonage sandbox.',
+    );
+    return res.json({ ok: true, messageId: result.messageId });
+  } catch (error) {
+    if (error instanceof WhatsAppConfigError) return res.status(503).json({ error: error.message });
+    if (error instanceof WhatsAppDeliveryError) return res.status(400).json({ error: error.message });
+    next(error);
+  }
+});
+
+router.post('/webhooks/vonage/inbound', (req, res) => {
+  const from = typeof req.body?.from === 'string' ? req.body.from : 'unknown';
+  const text = typeof req.body?.text === 'string' ? req.body.text : req.body?.message_type || 'inbound';
+  console.info(`Vonage WhatsApp inbound from ${from}: ${text}`);
+  return res.status(200).json({ ok: true });
+});
+
+router.post('/webhooks/vonage/status', (req, res) => {
+  const uuid = req.body?.message_uuid || req.body?.messageId || 'unknown';
+  const status = req.body?.status || 'unknown';
+  console.info(`Vonage WhatsApp status ${uuid}: ${status}`);
+  return res.status(200).json({ ok: true });
 });
 
 router.get('/owner/restaurants', auth, async (req, res, next) => {
@@ -903,10 +1088,14 @@ router.post('/owner/menu/items', auth, async (req, res, next) => {
         )
       ).rows[0];
       await writeMenuItemConfiguration(client, created.id, body);
-      return created;
+      const promotionNotificationIds = shouldNotifyPromotion(undefined, body.discount)
+        ? await queueRestaurantPromotionNotifications(client, { restaurantId, menuItemId: created.id, itemName: body.name, discount: body.discount! })
+        : [];
+      return { item: created, promotionNotificationIds };
     });
     if (!item) return res.status(400).json({ error: 'Choose a category from your restaurant menu' });
-    return res.status(201).json({ item });
+    for (const notificationId of item.promotionNotificationIds) void dispatchNotification(notificationId);
+    return res.status(201).json({ item: item.item, promotionRecipientCount: item.promotionNotificationIds.length });
   } catch (error) {
     next(error);
   }
@@ -929,14 +1118,64 @@ router.put('/owner/menu/items/:id', auth, async (req, res, next) => {
         )
       ).rows[0];
       if (!updated) return undefined;
+      const previousDiscount = (
+        await client.query<StoredMenuDiscount>(
+          'SELECT discount_type, value, starts_at, ends_at, is_active FROM menu_item_discounts WHERE menu_item_id=$1 FOR UPDATE',
+          [updated.id],
+        )
+      ).rows[0];
       await client.query('DELETE FROM menu_item_variations WHERE menu_item_id=$1', [updated.id]);
       await client.query('DELETE FROM menu_item_add_on_groups WHERE menu_item_id=$1', [updated.id]);
       await client.query('DELETE FROM menu_item_discounts WHERE menu_item_id=$1', [updated.id]);
       await writeMenuItemConfiguration(client, updated.id, body);
-      return updated;
+      const promotionNotificationIds = shouldNotifyPromotion(previousDiscount, body.discount)
+        ? await queueRestaurantPromotionNotifications(client, { restaurantId, menuItemId: updated.id, itemName: body.name, discount: body.discount! })
+        : [];
+      return { item: updated, promotionNotificationIds };
     });
     if (!item) return res.status(404).json({ error: 'Menu item or category not found' });
-    return res.json({ item });
+    for (const notificationId of item.promotionNotificationIds) void dispatchNotification(notificationId);
+    return res.json({ item: item.item, promotionRecipientCount: item.promotionNotificationIds.length });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/owner/menu/items/:id/promotion/notify', auth, async (req, res, next) => {
+  try {
+    const menuItemId = z.string().uuid().parse(req.params.id);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
+    if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    const promotion = await tx(async (client) => {
+      const item = (
+        await client.query<StoredMenuDiscount & { id: string; name: string }>(
+          `SELECT i.id, i.name, d.discount_type, d.value, d.starts_at, d.ends_at, d.is_active
+           FROM menu_items i JOIN menu_item_discounts d ON d.menu_item_id=i.id
+           WHERE i.id=$1 AND i.restaurant_id=$2 FOR UPDATE OF i`,
+          [menuItemId, restaurantId],
+        )
+      ).rows[0];
+      if (!item) return undefined;
+      if (!item.is_active || (item.ends_at && item.ends_at <= new Date())) return { notificationIds: [], unavailable: true };
+      const discount = {
+        discountType: item.discount_type,
+        value: Number(item.value),
+        startsAt: item.starts_at.toISOString(),
+        endsAt: item.ends_at?.toISOString() || null,
+        isActive: item.is_active,
+      } satisfies NonNullable<MenuItemInput['discount']>;
+      const notificationIds = await queueRestaurantPromotionNotifications(client, {
+        restaurantId,
+        menuItemId: item.id,
+        itemName: item.name,
+        discount,
+      });
+      return { notificationIds, unavailable: false };
+    });
+    if (!promotion) return res.status(404).json({ error: 'An active promotion was not found for this menu item' });
+    if (promotion.unavailable) return res.status(409).json({ error: 'Only active, unexpired promotions can be sent to customers' });
+    for (const notificationId of promotion.notificationIds) void dispatchNotification(notificationId);
+    return res.json({ promotionRecipientCount: promotion.notificationIds.length });
   } catch (error) {
     next(error);
   }
@@ -1145,15 +1384,23 @@ router.get('/coupons', auth, async (req, res, next) => {
   try {
     const restaurantId = z.string().uuid().optional().safeParse(req.query.restaurantId);
     if (!restaurantId.success) return res.status(400).json({ error: 'Invalid restaurant id' });
-    const coupons = await pool.query(
-      `SELECT code, discount_type AS "discountType", value, min_order_cents AS "minOrderCents", description,
-              restaurant_id AS "restaurantId", ends_at AS "endsAt"
-       FROM coupons
-       WHERE is_active=true AND starts_at <= now() AND (ends_at IS NULL OR ends_at > now())
-         AND (restaurant_id IS NULL OR restaurant_id=$1)
-       ORDER BY restaurant_id NULLS LAST, code`,
-      [restaurantId.data || null],
-    );
+    const coupons = await tx(async (client) => {
+      await ensureLoyaltyRewardCoupons(client, req.userId!);
+      return client.query(
+        `SELECT code, discount_type AS "discountType", value, min_order_cents AS "minOrderCents", description,
+                restaurant_id AS "restaurantId", ends_at AS "endsAt", false AS "isLoyaltyReward", NULL::int AS "thresholdPoints"
+         FROM coupons
+         WHERE is_active=true AND starts_at <= now() AND (ends_at IS NULL OR ends_at > now())
+           AND (restaurant_id IS NULL OR restaurant_id=$1)
+         UNION ALL
+         SELECT code, 'FIXED_AMOUNT' AS "discountType", value_cents AS value, 0 AS "minOrderCents", 'RM2 loyalty reward' AS description,
+                NULL::uuid AS "restaurantId", NULL::timestamptz AS "endsAt", true AS "isLoyaltyReward", threshold_points AS "thresholdPoints"
+         FROM loyalty_reward_coupons
+         WHERE user_id=$2 AND redeemed_at IS NULL
+         ORDER BY "isLoyaltyReward" DESC, "restaurantId" NULLS LAST, code`,
+        [restaurantId.data || null, req.userId],
+      );
+    });
     return res.json({ coupons: coupons.rows });
   } catch (error) {
     next(error);
@@ -1331,6 +1578,7 @@ router.post('/orders', auth, async (req, res, next) => {
       if (subtotalCents < minimumOrderCents) throw new OrderValidationError(`Minimum order is RM ${(minimumOrderCents / 100).toFixed(2)}`);
       let discountCents = 0;
       let couponCode: string | null = null;
+      let loyaltyRewardId: string | null = null;
       if (body.couponCode) {
         const coupon = (
           await client.query(
@@ -1339,16 +1587,32 @@ router.post('/orders', auth, async (req, res, next) => {
             [body.couponCode],
           )
         ).rows[0];
-        if (!coupon || !coupon.is_active || coupon.starts_at > new Date() || (coupon.ends_at && coupon.ends_at <= new Date())) {
-          throw new OrderValidationError('This coupon is not active');
+        if (coupon) {
+          if (!coupon.is_active || coupon.starts_at > new Date() || (coupon.ends_at && coupon.ends_at <= new Date())) {
+            throw new OrderValidationError('This coupon is not active');
+          }
+          if (coupon.restaurant_id && coupon.restaurant_id !== restaurantId) throw new OrderValidationError('This coupon cannot be used at this restaurant');
+          if (subtotalCents < Number(coupon.min_order_cents)) throw new OrderValidationError(`This coupon requires an order of at least RM ${(Number(coupon.min_order_cents) / 100).toFixed(2)}`);
+          discountCents = coupon.discount_type === 'PERCENTAGE'
+            ? Math.round(subtotalCents * (Number(coupon.value) / 100))
+            : Number(coupon.value);
+          couponCode = coupon.code;
+        } else {
+          const reward = (
+            await client.query(
+              `SELECT id, user_id, code, value_cents, redeemed_order_id
+               FROM loyalty_reward_coupons WHERE code=$1 FOR UPDATE`,
+              [body.couponCode],
+            )
+          ).rows[0];
+          if (!reward) throw new OrderValidationError('This coupon is not active');
+          if (reward.user_id !== req.userId) throw new OrderValidationError('This loyalty reward belongs to another customer');
+          if (reward.redeemed_order_id) throw new OrderValidationError('This loyalty reward has already been used');
+          discountCents = Number(reward.value_cents);
+          couponCode = reward.code;
+          loyaltyRewardId = reward.id;
         }
-        if (coupon.restaurant_id && coupon.restaurant_id !== restaurantId) throw new OrderValidationError('This coupon cannot be used at this restaurant');
-        if (subtotalCents < Number(coupon.min_order_cents)) throw new OrderValidationError(`This coupon requires an order of at least RM ${(Number(coupon.min_order_cents) / 100).toFixed(2)}`);
-        discountCents = coupon.discount_type === 'PERCENTAGE'
-          ? Math.round(subtotalCents * (Number(coupon.value) / 100))
-          : Number(coupon.value);
         discountCents = Math.min(subtotalCents, discountCents);
-        couponCode = coupon.code;
       }
       const totalCents = subtotalCents - discountCents;
       const created = (
@@ -1360,6 +1624,15 @@ router.post('/orders', auth, async (req, res, next) => {
           [req.userId, restaurantId, subtotalCents, discountCents, couponCode, JSON.stringify(address), totalCents],
         )
       ).rows[0];
+      if (loyaltyRewardId) {
+        const redeemed = await client.query(
+          `UPDATE loyalty_reward_coupons
+           SET redeemed_order_id=$2, redeemed_at=now()
+           WHERE id=$1 AND redeemed_order_id IS NULL`,
+          [loyaltyRewardId, created.id],
+        );
+        if (redeemed.rowCount !== 1) throw new OrderValidationError('This loyalty reward has already been used');
+      }
       for (const line of calculatedLines) {
         await client.query(
           `INSERT INTO order_items(order_id, menu_item_id, item_name, unit_price_cents, quantity, selections, line_total_cents)
@@ -1371,7 +1644,7 @@ router.post('/orders', auth, async (req, res, next) => {
       const notificationId = await queueOrderNotification(client, created.id, 'ORDER_PLACED', req.userId);
       return { ...created, notificationId };
     });
-    if (order.notificationId) void dispatchNotificationEmail(order.notificationId);
+    if (order.notificationId) void dispatchNotification(order.notificationId);
     return res.status(201).json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(400).json({ error: error.message });
@@ -1433,11 +1706,13 @@ router.patch('/owner/orders/:id', auth, async (req, res, next) => {
       await addOrderStatusEvent(client, current.id, transition.to, req.userId!, body.note);
       const notificationId = transition.to === 'CONFIRMED'
         ? await queueOrderNotification(client, current.id, 'ORDER_ACCEPTED', req.userId)
-        : undefined;
+        : transition.to === 'CANCELLED'
+          ? await queueOrderNotification(client, current.id, 'ORDER_CANCELLED', req.userId, body.note)
+          : undefined;
       return { ...updated, notificationId };
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
-    if (order.notificationId) void dispatchNotificationEmail(order.notificationId);
+    if (order.notificationId) void dispatchNotification(order.notificationId);
     return res.json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
@@ -1512,7 +1787,7 @@ router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
       return { ...updated, notificationId };
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
-    if (order.notificationId) void dispatchNotificationEmail(order.notificationId);
+    if (order.notificationId) void dispatchNotification(order.notificationId);
     return res.json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
@@ -1540,7 +1815,8 @@ router.post('/rider/orders/:id/deliver', auth, async (req, res, next) => {
         )
       ).rows[0];
       await addOrderStatusEvent(client, current.id, 'DELIVERED', req.userId!);
-      await client.query(
+      const loyalty = (
+        await client.query<{ points: number }>(
         `WITH earned AS (
            INSERT INTO loyalty_ledger(user_id, points, reason, order_id)
            VALUES($1, $2, 'ORDER_DELIVERED', $3)
@@ -1548,14 +1824,33 @@ router.post('/rider/orders/:id/deliver', auth, async (req, res, next) => {
            RETURNING user_id, points
          )
          UPDATE users u SET loyalty_points=u.loyalty_points + earned.points, updated_at=now()
-         FROM earned WHERE u.id=earned.user_id`,
+         FROM earned WHERE u.id=earned.user_id
+         RETURNING u.loyalty_points AS points`,
         [current.user_id, Math.floor(Number(current.total_cents) / 100), current.id],
-      );
+        )
+      ).rows[0];
+      const unlockedRewards = loyalty ? await ensureLoyaltyRewardCoupons(client, current.user_id) : [];
       const notificationId = await queueOrderNotification(client, current.id, 'DELIVERED', req.userId);
-      return { ...updated, notificationId };
+      const rewardNotificationId = unlockedRewards.length
+        ? await queueUserNotification(client, {
+            userId: current.user_id,
+            type: 'PROMOTION',
+            title: 'RM2 loyalty reward unlocked',
+            message: unlockedRewards.length === 1
+              ? `You reached ${unlockedRewards[0].thresholdPoints} loyalty points and unlocked an RM 2 coupon. Use ${unlockedRewards[0].code} at checkout from any restaurant.`
+              : `You reached ${unlockedRewards[unlockedRewards.length - 1].thresholdPoints} loyalty points and unlocked ${unlockedRewards.length} RM 2 coupons. Use them at checkout from any restaurant.`,
+            metadata: {
+              loyaltyReward: true,
+              codes: unlockedRewards.map((reward) => reward.code),
+              thresholdPoints: unlockedRewards.map((reward) => reward.thresholdPoints),
+              valueCents: loyaltyRewardValueCents,
+            },
+          })
+        : undefined;
+      return { ...updated, notificationIds: [notificationId, rewardNotificationId].filter((id): id is string => Boolean(id)) };
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
-    if (order.notificationId) void dispatchNotificationEmail(order.notificationId);
+    for (const notificationId of order.notificationIds) void dispatchNotification(notificationId);
     return res.json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
@@ -1693,16 +1988,30 @@ router.post('/reviews', auth, async (req, res, next) => {
 
 router.get('/loyalty', auth, async (req, res, next) => {
   try {
-    const user = (await pool.query('SELECT loyalty_points AS points FROM users WHERE id=$1', [req.userId]))
-      .rows[0];
-    const ledger = (
-      await pool.query(
-        'SELECT points, reason, order_id AS "orderId", created_at AS "createdAt" FROM loyalty_ledger WHERE user_id=$1 ORDER BY created_at DESC LIMIT 50',
-        [req.userId],
-      )
-    ).rows;
-    return res.json({ points: user.points, ledger });
+    const loyalty = await tx(async (client) => {
+      const user = (
+        await client.query<{ points: number }>('SELECT loyalty_points AS points FROM users WHERE id=$1 FOR UPDATE', [req.userId])
+      ).rows[0];
+      if (!user) throw new OrderValidationError('Account not found');
+      await ensureLoyaltyRewardCoupons(client, req.userId!);
+      const [ledger, rewards] = await Promise.all([
+        client.query(
+          'SELECT points, reason, order_id AS "orderId", created_at AS "createdAt" FROM loyalty_ledger WHERE user_id=$1 ORDER BY created_at DESC LIMIT 50',
+          [req.userId],
+        ),
+        client.query<LoyaltyRewardCoupon>(
+          `SELECT code, threshold_points AS "thresholdPoints", value_cents AS "valueCents", issued_at AS "issuedAt"
+           FROM loyalty_reward_coupons
+           WHERE user_id=$1 AND redeemed_at IS NULL
+           ORDER BY threshold_points, issued_at`,
+          [req.userId],
+        ),
+      ]);
+      return { points: user.points, ledger: ledger.rows, rewards: rewards.rows };
+    });
+    return res.json(loyalty);
   } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(404).json({ error: error.message });
     next(error);
   }
 });
