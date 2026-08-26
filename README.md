@@ -1,4 +1,4 @@
-# Mahbub Food Delivery — Customer, Restaurant & Rider
+# Mahbub Food Delivery
 
 Customer, restaurant-owner, and rider foundation for a multi-vendor food-delivery platform, built as a TypeScript monorepo with an Express API and a React web client.
 
