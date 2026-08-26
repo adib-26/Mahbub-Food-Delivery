@@ -256,6 +256,13 @@ POST   /api/notification-preferences/test-whatsapp
 POST   /api/webhooks/vonage/inbound
 POST   /api/webhooks/vonage/status
 ```
+### Website Preview
+<img width="1268" height="644" alt="Screenshot 2026-08-26 at 12 02 14 PM" src="https://github.com/user-attachments/assets/2cc2242c-b882-48b6-89ac-dd842c4c41a4" />
+<img width="1235" height="666" alt="Screenshot 2026-08-26 at 12 02 51 PM" src="https://github.com/user-attachments/assets/c2b209e5-e6a6-4d82-b194-18c0445c73ee" />
+<img width="1220" height="640" alt="Screenshot 2026-08-26 at 12 03 48 PM" src="https://github.com/user-attachments/assets/e71a14f4-6a6d-4863-8ee5-5d5339ab5284" />
+<img width="1199" height="648" alt="Screenshot 2026-08-26 at 12 04 33 PM" src="https://github.com/user-attachments/assets/a0d4f141-d100-4504-971c-105ff4268f32" />
+
+
 
 Order placement, restaurant acceptance, rider pickup, and delivery create notification events for the customer. A delivered-order notification offers separate restaurant and rider review actions, and each review is limited to the customer’s own delivered order. Email deliveries are sent through Mailpit/SMTP. WhatsApp deliveries use the Vonage Messages API sandbox; provider message IDs are stored in the delivery history. The notification center polls for new events every 30 seconds and exposes delivery-channel preferences for email, WhatsApp, push, and real-time updates.
 
