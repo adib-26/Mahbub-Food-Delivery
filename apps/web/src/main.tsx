@@ -11,6 +11,7 @@ import {
 } from './account';
 import { api } from './api';
 import { NotificationsPanel } from './notifications';
+import { AuthoritySupportPanel, CustomerSupportPanel } from './support';
 import './styles.css';
 
 type ApiUser = {
@@ -19,6 +20,7 @@ type ApiUser = {
   email: string;
   loyaltyPoints: number;
   role?: 'CUSTOMER' | 'RESTAURANT' | 'RIDER' | 'ADMIN';
+  isAuthorityAdmin?: boolean;
   emailVerified?: boolean;
   emailVerifiedAt?: string | null;
 };
@@ -52,7 +54,7 @@ function App() {
   const [path, setPath] = useState(readPath);
   const [user, setUser] = useState<CustomerUser | null>(null);
   const [loading, setLoading] = useState(true);
-  const isPublicRoute = ['/verify-email', '/forgot-password', '/reset-password'].includes(path);
+  const isPublicRoute = ['/verify-email', '/forgot-password', '/reset-password', '/authority/login'].includes(path);
 
   const navigate = (nextPath: string) => {
     if (window.location.pathname !== nextPath) {
@@ -98,16 +100,28 @@ function App() {
   if (path === '/verify-email') return <VerifyEmail onContinue={() => navigate('/')} />;
   if (path === '/forgot-password') return <ForgotPassword onBack={() => navigate('/')} />;
   if (path === '/reset-password') return <ResetPassword onContinue={() => navigate('/')} />;
+  if (path === '/authority/login') return <AuthorityLogin onLogin={(nextUser) => { setUser(nextUser); navigate('/authority/riders'); }} onBack={() => navigate('/')} />;
 
   if (loading) {
     return <div className="grid min-h-screen place-items-center bg-cream text-ink">Loading your account…</div>;
   }
 
   if (!user) {
-    return <Auth onLogin={setUser} onForgotPassword={() => navigate('/forgot-password')} />;
+    return path === '/authority/riders'
+      ? <AuthorityLogin onLogin={(nextUser) => { setUser(nextUser); navigate('/authority/riders'); }} onBack={() => navigate('/')} />
+      : <Auth onLogin={setUser} onForgotPassword={() => navigate('/forgot-password')} />;
   }
 
-  return user.role === 'RESTAURANT' ? (
+  if (path === '/authority/riders' && !user.isAuthorityAdmin) {
+    return <div className="grid min-h-screen place-items-center bg-cream px-5 text-center text-ink"><div><h1 className="text-3xl font-black">Authority access required</h1><p className="mt-2 text-slate-500">Only rider-authority administrators can review verification submissions.</p><button type="button" className="mt-6 rounded-xl bg-brand px-5 py-3 font-bold text-white" onClick={() => navigate('/')}>Back to account</button></div></div>;
+  }
+
+  return path === '/authority/riders' && user.isAuthorityAdmin ? (
+    <RiderAuthorityPage user={user} onNavigate={navigate} onSignOut={() => {
+      localStorage.removeItem('accessToken');
+      setUser(null);
+    }} />
+  ) : user.role === 'RESTAURANT' ? (
     <RestaurantDashboard user={user} onSignOut={() => {
       localStorage.removeItem('accessToken');
       setUser(null);
@@ -120,6 +134,7 @@ function App() {
   ) : (
     <CustomerDashboard
       user={user}
+      onNavigate={navigate}
       onUserRefresh={() => {
         api<{ user: ApiUser }>('/me')
           .then((response) => setUser(toCustomerUser(response.user)))
@@ -131,6 +146,46 @@ function App() {
       }}
     />
   );
+}
+
+function AuthorityLogin({ onLogin, onBack }: { onLogin: (user: CustomerUser) => void; onBack: () => void }) {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSubmitting(true);
+    setError('');
+    try {
+      const response = await api<AuthResponse>('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password, role: 'ADMIN' }),
+      });
+      localStorage.setItem('accessToken', response.accessToken);
+      onLogin(toCustomerUser(response.user));
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to sign in to the authority workspace.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return <AuthLayout>
+    <span className="inline-flex rounded-full bg-sage px-3 py-1 text-xs font-bold uppercase tracking-wider text-brand">Operations access</span>
+    <h1 className="mt-5 text-3xl font-black text-ink">Authority sign in</h1>
+    <p className="mt-3 text-slate-600">Sign in to review rider verification submissions and uploaded documents.</p>
+    <form className="mt-7" onSubmit={(event) => void submit(event)}>
+      <label className="sr-only" htmlFor="authority-email">Authority email</label>
+      <input id="authority-email" className="field" type="email" autoComplete="username" placeholder="Authority email" required value={email} onChange={(event) => setEmail(event.target.value)} />
+      <label className="sr-only" htmlFor="authority-password">Password</label>
+      <input id="authority-password" className="field" type="password" autoComplete="current-password" placeholder="Password" minLength={8} required value={password} onChange={(event) => setPassword(event.target.value)} />
+      {error && <p className="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+      <button type="submit" className="w-full rounded-xl bg-brand py-3 font-bold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60" disabled={submitting}>{submitting ? 'Signing in…' : 'Sign in to authority'}</button>
+    </form>
+    <button type="button" className="mt-5 w-full text-sm font-semibold text-brand hover:underline" onClick={onBack}>Back to standard sign in</button>
+  </AuthLayout>;
 }
 
 function Auth({
@@ -286,24 +341,27 @@ function Auth({
         type="button"
         className="mt-5 w-full text-sm font-semibold text-brand hover:underline"
         onClick={() => {
-          setMode(mode === 'login' ? 'register' : 'login');
+          const nextMode = mode === 'login' ? 'register' : 'login';
+          setMode(nextMode);
           setError('');
         }}
       >
         {mode === 'login' ? 'New here? Create an account' : 'Already registered? Sign in'}
       </button>
+      {mode === 'login' && <a href="/authority/login" className="mt-3 block text-center text-xs font-semibold text-slate-500 hover:text-brand">Authority workspace</a>}
     </AuthLayout>
   );
 }
 
 function RoleSelector({ mode, value, onChange }: { mode: 'login' | 'register'; value: AccountRole; onChange: (role: AccountRole) => void }) {
+  const roles = accountRoles;
   return (
     <fieldset className="mb-5">
       <legend className="mb-2 text-sm font-bold text-slate-700">
         {mode === 'login' ? 'Sign in to your workspace' : 'I want to join as'}
       </legend>
       <div className="grid gap-2 sm:grid-cols-3">
-        {accountRoles.map((role) => {
+        {roles.map((role) => {
           const selected = value === role.value;
           return (
             <button
@@ -662,14 +720,18 @@ type DeliveryAddress = {
   state?: string | null;
   postalCode?: string;
   country?: string;
+  latitude?: number;
+  longitude?: number;
 };
 
 type RiderOrder = {
   id: string;
-  status?: string;
+  status: string;
+  paymentMethod?: 'CASH' | 'STRIPE';
   totalCents: number;
   deliveryAddress: DeliveryAddress | null;
   createdAt: string;
+  updatedAt: string;
   restaurantName: string;
   restaurantAddress: string | null;
   customerName: string;
@@ -680,6 +742,7 @@ type RiderOrder = {
 type RestaurantOrder = {
   id: string;
   status: string;
+  paymentMethod?: 'CASH' | 'STRIPE';
   totalCents: number;
   subtotalCents: number;
   discountCents: number;
@@ -703,42 +766,747 @@ function formatDeliveryAddress(address: DeliveryAddress | null) {
     .join(', ');
 }
 
-function RiderDashboard({ user, onSignOut }: { user: CustomerUser; onSignOut: () => void }) {
-  const [available, setAvailable] = useState<RiderOrder[] | null>(null);
-  const [active, setActive] = useState<RiderOrder[] | null>(null);
+function paymentMethodLabel(value?: 'CASH' | 'STRIPE') {
+  return value === 'STRIPE' ? 'Stripe' : 'Cash on delivery';
+}
+
+type RiderVehicle = {
+  id: string;
+  vehicleType: 'SCOOTER' | 'MOTORCYCLE';
+  plateNumber: string | null;
+  make: string | null;
+  model: string | null;
+  colour: string | null;
+  capacityKg: number | null;
+  isActive: boolean;
+  updatedAt: string;
+};
+
+type RiderProfile = {
+  userId: string;
+  verificationStatus: 'DRAFT' | 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
+  availabilityStatus: 'OFFLINE' | 'ONLINE' | 'ON_DELIVERY';
+  emergencyContactName: string | null;
+  emergencyContactPhone: string | null;
+  currentLatitude: number | null;
+  currentLongitude: number | null;
+  currentLocationAccuracyMeters: number | null;
+  currentLocationAt: string | null;
+  verificationSubmittedAt: string | null;
+  verifiedAt: string | null;
+  verificationNote: string | null;
+  activeVehicle: RiderVehicle | null;
+};
+
+type RiderDocument = {
+  id: string;
+  documentType: 'NATIONAL_ID' | 'DRIVING_LICENSE' | 'VEHICLE_REGISTRATION' | 'INSURANCE';
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  expiresAt: string | null;
+  reviewNote: string | null;
+  createdAt: string;
+};
+
+type RiderEarnings = {
+  todayGrossCents: number;
+  weekGrossCents: number;
+  pendingCents: number;
+  todayTripCount: number;
+};
+
+type RiderTrip = { date: string; tripCount: number; grossCents: number };
+type RiderEarningRow = {
+  id: string;
+  orderId: string;
+  baseCents: number;
+  variableCents: number;
+  grossCents: number;
+  payoutStatus: 'PENDING' | 'APPROVED' | 'PAID' | 'VOID';
+  earnedAt: string;
+  restaurantName: string | null;
+};
+
+type RiderDashboardData = {
+  profile: RiderProfile;
+  activeOrders: RiderOrder[];
+  availableOrders: RiderOrder[];
+  availabilityReason: string | null;
+  earnings: RiderEarnings;
+  trips: RiderTrip[];
+  documents: RiderDocument[];
+  recentEarnings?: RiderEarningRow[];
+  earningPolicy: { baseCents: number; percentage: number };
+};
+
+type RiderVehicleForm = {
+  vehicleType: RiderVehicle['vehicleType'];
+  plateNumber: string;
+  make: string;
+  model: string;
+  colour: string;
+  capacityKg: string;
+};
+
+const emptyRiderVehicleForm: RiderVehicleForm = {
+  vehicleType: 'MOTORCYCLE', plateNumber: '', make: '', model: '', colour: '', capacityKg: '',
+};
+
+function riderVerificationPrerequisiteError(profile: RiderProfile | null | undefined) {
+  const missing: string[] = [];
+  const vehicle = profile?.activeVehicle;
+
+  if (!vehicle) {
+    missing.push('an active delivery vehicle');
+  } else {
+    if (vehicle.vehicleType !== 'SCOOTER' && vehicle.vehicleType !== 'MOTORCYCLE') missing.push('a scooter or motorcycle');
+    if (!vehicle.plateNumber?.trim()) missing.push('vehicle registration number');
+    if (!vehicle.make?.trim()) missing.push('vehicle make');
+    if (!vehicle.model?.trim()) missing.push('vehicle model');
+    if (!vehicle.colour?.trim()) missing.push('vehicle colour');
+    if (!Number.isFinite(Number(vehicle.capacityKg)) || Number(vehicle.capacityKg) <= 0) missing.push('vehicle carrying capacity');
+  }
+
+  if (!profile?.emergencyContactName?.trim()) missing.push('emergency contact name');
+  if (!profile?.emergencyContactPhone?.trim()) missing.push('emergency contact phone');
+
+  return missing.length
+    ? `Complete the following before rider verification can be submitted or approved: ${missing.join(', ')}.`
+    : undefined;
+}
+
+function fileToDataUrl(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Unable to read the selected image.'));
+    reader.onerror = () => reject(new Error('Unable to read the selected image.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function riderStatusStyle(status: string) {
+  if (status === 'APPROVED' || status === 'ONLINE' || status === 'PAID') return 'bg-emerald-100 text-emerald-800';
+  if (status === 'PENDING' || status === 'ON_DELIVERY' || status === 'APPROVED') return 'bg-amber-100 text-amber-800';
+  if (status === 'REJECTED' || status === 'SUSPENDED' || status === 'OFFLINE' || status === 'VOID') return 'bg-red-100 text-red-800';
+  return 'bg-slate-100 text-slate-700';
+}
+
+function riderStatusLabel(status: string) {
+  return status.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (letter: string) => letter.toUpperCase());
+}
+
+type AdminRiderDocument = {
+  id: string;
+  documentType: RiderDocument['documentType'];
+  documentUrl: string;
+  status: RiderDocument['status'];
+  reviewNote: string | null;
+};
+
+type AdminRider = {
+  id: string;
+  fullName: string;
+  email: string;
+  phone: string | null;
+  verificationStatus: RiderProfile['verificationStatus'];
+  availabilityStatus: RiderProfile['availabilityStatus'];
+  verificationSubmittedAt: string | null;
+  verificationNote: string | null;
+  documents: AdminRiderDocument[];
+  activeVehicle: Pick<RiderVehicle, 'vehicleType' | 'plateNumber' | 'make' | 'model'> | null;
+};
+
+type RiderPayoutStatus = 'PENDING' | 'APPROVED' | 'PAID' | 'VOID';
+
+type AuthorityRiderPayoutPolicy = {
+  baseCents: number;
+  percentage: number;
+  updatedAt: string | null;
+};
+
+type AuthorityRiderPayoutSummary = {
+  pendingCents: number;
+  approvedCents: number;
+  paidCents: number;
+  voidCents: number;
+  pendingCount: number;
+  approvedCount: number;
+  paidCount: number;
+  voidCount: number;
+};
+
+type AuthorityRiderPayout = {
+  id: string;
+  riderUserId: string;
+  riderName: string;
+  riderEmail: string | null;
+  orderId: string;
+  restaurantName: string | null;
+  baseCents: number;
+  variableCents: number;
+  grossCents: number;
+  payoutStatus: RiderPayoutStatus;
+  earnedAt: string;
+  approvedAt: string | null;
+  paidAt: string | null;
+  payoutReference: string | null;
+  payoutNote: string | null;
+};
+
+type AuthorityRiderPayoutData = {
+  policy: AuthorityRiderPayoutPolicy;
+  summary: AuthorityRiderPayoutSummary;
+  payouts: AuthorityRiderPayout[];
+};
+
+function AuthorityDocumentCard({
+  document,
+  disabled,
+  deleting,
+  onDelete,
+  onPreview,
+}: {
+  document: AdminRiderDocument;
+  disabled: boolean;
+  deleting: boolean;
+  onDelete: () => void;
+  onPreview: () => void;
+}) {
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const label = riderStatusLabel(document.documentType);
+
+  useEffect(() => {
+    setPreviewFailed(false);
+  }, [document.documentUrl]);
+
+  return <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+    <button type="button" className="group block w-full text-left" onClick={onPreview} aria-label={`Review ${label}`}>
+      <div className="relative grid h-36 place-items-center bg-slate-100 p-2">
+        {previewFailed
+          ? <div className="px-4 text-center text-xs font-medium text-slate-500">Document preview is unavailable. Try uploading a new image.</div>
+          : <img className="h-full w-full object-contain" src={document.documentUrl} alt={`${label} document`} onError={() => setPreviewFailed(true)} />}
+        {!previewFailed && <span className="absolute inset-0 grid place-items-center bg-ink/0 text-xs font-bold text-white transition group-hover:bg-ink/55 group-focus-visible:bg-ink/55">View full document</span>}
+      </div>
+      <div className="space-y-1.5 p-3">
+        <p className="text-xs font-black text-ink">{label}</p>
+        <span className={`inline-flex rounded-full px-2 py-1 text-[10px] font-bold ${riderStatusStyle(document.status)}`}>{riderStatusLabel(document.status)}</span>
+      </div>
+    </button>
+    <button type="button" disabled={disabled} className="w-full border-t border-red-100 px-3 py-2.5 text-xs font-bold text-red-700 hover:bg-red-50 disabled:opacity-60" onClick={onDelete}>{deleting ? 'Deleting…' : 'Delete evidence'}</button>
+  </div>;
+}
+
+function RiderAuthorityPage({ user, onNavigate, onSignOut }: { user: CustomerUser; onNavigate: (path: string) => void; onSignOut: () => void }) {
+  const [riders, setRiders] = useState<AdminRider[] | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busyId, setBusyId] = useState('');
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [preview, setPreview] = useState<{ riderName: string; document: AdminRiderDocument } | null>(null);
 
-  async function loadOrders() {
-    const [availableResponse, activeResponse] = await Promise.all([
-      api<{ orders: RiderOrder[] }>('/rider/orders/available'),
-      api<{ orders: RiderOrder[] }>('/rider/orders/active'),
-    ]);
-    setAvailable(availableResponse.orders);
-    setActive(activeResponse.orders);
+  async function load() {
+    const response = await api<{ riders: AdminRider[] }>('/admin/riders');
+    setRiders(response.riders);
   }
 
   useEffect(() => {
-    loadOrders().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to load rider orders.'));
+    load().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to load rider verification queue.'));
   }, []);
 
-  async function act(path: string, successMessage: string) {
+  async function refreshQueue() {
+    setIsRefreshing(true);
     setError('');
-    setNotice('');
-    setBusyId(path);
     try {
-      await api(path, { method: 'POST' });
-      await loadOrders();
-      setNotice(successMessage);
+      await load();
+      setNotice('Rider verification queue refreshed.');
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Unable to update this order.');
+      setError(requestError instanceof Error ? requestError.message : 'Unable to refresh rider verification queue.');
+    } finally {
+      setIsRefreshing(false);
+    }
+  }
+
+  async function review(rider: AdminRider, status: 'APPROVED' | 'REJECTED' | 'SUSPENDED') {
+    setBusyId(`${rider.id}-${status}`);
+    setError('');
+    try {
+      await api(`/admin/riders/${rider.id}/verification`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, note: status === 'APPROVED' ? 'Rider verified by operations.' : 'Please review the verification requirements and submit clear supporting documents.' }),
+      });
+      await load();
+      setNotice(`${rider.fullName} is now ${riderStatusLabel(status)}.`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to update rider verification.');
     } finally {
       setBusyId('');
     }
   }
 
-  const hasActiveDelivery = Boolean(active?.length);
+  async function removeDocument(rider: AdminRider, document: AdminRiderDocument) {
+    if (!window.confirm(`Delete the ${riderStatusLabel(document.documentType).toLowerCase()} for ${rider.fullName}? This will require the rider to submit verification again.`)) return;
+    setBusyId(`${rider.id}-${document.id}-delete`);
+    setError('');
+    setNotice('');
+    try {
+      await api(`/admin/riders/${rider.id}/documents/${document.id}`, { method: 'DELETE' });
+      await load();
+      setNotice(`Document removed. ${rider.fullName} must submit verification again.`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to remove the verification document.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function cancelVerification(rider: AdminRider) {
+    if (!window.confirm(`Cancel ${rider.fullName}'s verification submission and clear all uploaded documents?`)) return;
+    setBusyId(`${rider.id}-cancel`);
+    setError('');
+    setNotice('');
+    try {
+      await api(`/admin/riders/${rider.id}/verification/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ note: 'Verification submission cancelled by rider authority.' }),
+      });
+      await load();
+      setNotice(`Verification cancelled. ${rider.fullName} must submit new documents.`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to cancel the verification submission.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  return <div className="min-h-screen bg-[#f6f7f4] text-ink">
+    <header className="border-b border-slate-200 bg-white"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4 sm:px-8"><Brand /><div className="flex items-center gap-3"><button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold hover:bg-sage" onClick={() => onNavigate('/')}>Customer workspace</button><button type="button" className="rounded-full bg-sage px-4 py-2 text-sm font-bold text-brand" onClick={() => onNavigate('/authority/riders')}>Rider authority</button><span className="hidden text-sm text-slate-500 sm:block">{user.fullName}</span><button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold hover:bg-sage" onClick={onSignOut}>Sign out</button></div></div></header>
+    <main className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-10"><div className="flex flex-wrap items-end justify-between gap-4"><div><p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Operations control</p><h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Rider verification queue</h1><p className="mt-2 max-w-2xl text-slate-500">Approve verified riders before they can switch online. The queue includes vehicle information and the submitted document evidence.</p></div><button type="button" disabled={isRefreshing || Boolean(busyId)} className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-ink shadow-sm hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void refreshQueue()}>{isRefreshing ? 'Refreshing…' : 'Refresh queue'}</button></div>{error && <p className="mt-5 rounded-2xl bg-red-50 p-4 text-sm text-red-700">{error}</p>}{notice && <p className="mt-5 rounded-2xl bg-emerald-50 p-4 text-sm text-emerald-800">{notice}</p>}
+      {!riders ? <p className="mt-8 text-slate-500">Loading verification queue…</p> : riders.length === 0 ? <p className="mt-8 rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-slate-500">No rider accounts have been registered.</p> : <div className="mt-8 grid gap-5 xl:grid-cols-2">{riders.map((rider) => <article key={rider.id} className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-xl font-black">{rider.fullName}</h2><p className="mt-1 text-sm text-slate-500">{rider.email}{rider.phone ? ` · ${rider.phone}` : ''}</p></div><span className={`rounded-full px-3 py-1 text-xs font-black ${riderStatusStyle(rider.verificationStatus)}`}>{riderStatusLabel(rider.verificationStatus)}</span></div><div className="mt-4 rounded-xl bg-slate-50 p-4 text-sm"><p><span className="font-bold">Vehicle:</span> {rider.activeVehicle ? `${riderStatusLabel(rider.activeVehicle.vehicleType)}${rider.activeVehicle.plateNumber ? ` · ${rider.activeVehicle.plateNumber}` : ''}${rider.activeVehicle.make ? ` · ${rider.activeVehicle.make} ${rider.activeVehicle.model || ''}` : ''}` : 'No active vehicle'}</p><p className="mt-1"><span className="font-bold">Availability:</span> {riderStatusLabel(rider.availabilityStatus)}</p>{rider.verificationSubmittedAt && <p className="mt-1"><span className="font-bold">Submitted:</span> {new Date(rider.verificationSubmittedAt).toLocaleString('en-MY')}</p>}</div><section className="mt-5" aria-label={`${rider.fullName} verification documents`}><div className="mb-3 flex items-center justify-between gap-3"><h3 className="text-sm font-black text-ink">Submitted documents</h3><span className="text-xs text-slate-500">Select a document to review it in full.</span></div><div className="grid grid-cols-1 gap-3 sm:grid-cols-2">{rider.documents.length === 0 ? <p className="col-span-full rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-sm text-slate-500">No documents submitted.</p> : rider.documents.map((document) => <AuthorityDocumentCard key={document.id} document={document} disabled={Boolean(busyId)} deleting={busyId === `${rider.id}-${document.id}-delete`} onPreview={() => setPreview({ riderName: rider.fullName, document })} onDelete={() => void removeDocument(rider, document)} />)}</div></section><div className="mt-5 flex flex-wrap gap-3"><button type="button" disabled={Boolean(busyId)} className="rounded-xl bg-brand px-4 py-3 text-sm font-bold text-white disabled:opacity-60" onClick={() => void review(rider, 'APPROVED')}>{busyId === `${rider.id}-APPROVED` ? 'Approving…' : 'Approve rider'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-red-200 px-4 py-3 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-60" onClick={() => void review(rider, 'REJECTED')}>{busyId === `${rider.id}-REJECTED` ? 'Rejecting…' : 'Reject'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60" onClick={() => void review(rider, 'SUSPENDED')}>{busyId === `${rider.id}-SUSPENDED` ? 'Suspending…' : 'Suspend'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-amber-200 px-4 py-3 text-sm font-bold text-amber-800 hover:bg-amber-50 disabled:opacity-60" onClick={() => void cancelVerification(rider)}>{busyId === `${rider.id}-cancel` ? 'Cancelling…' : 'Cancel submission'}</button></div></article>)}</div>}
+    </main>
+    <AuthorityRiderPayoutPanel />
+    <AuthoritySupportPanel />
+    {preview && <Modal title={riderStatusLabel(preview.document.documentType)} eyebrow="Rider authority · Evidence review" wide onClose={() => setPreview(null)}><div className="space-y-5"><div className="overflow-hidden rounded-2xl border border-slate-200 bg-slate-100 p-3"><img className="mx-auto max-h-[65vh] w-full object-contain" src={preview.document.documentUrl} alt={`${riderStatusLabel(preview.document.documentType)} uploaded by ${preview.riderName}`} /></div><div className="grid gap-3 rounded-2xl bg-slate-50 p-4 text-sm sm:grid-cols-2"><p><span className="font-bold">Rider:</span> {preview.riderName}</p><p><span className="font-bold">Document status:</span> {riderStatusLabel(preview.document.status)}</p>{preview.document.reviewNote && <p className="sm:col-span-2"><span className="font-bold">Review note:</span> {preview.document.reviewNote}</p>}</div><div className="flex justify-end"><button type="button" className="rounded-xl bg-ink px-4 py-3 text-sm font-bold text-white" onClick={() => setPreview(null)}>Close document</button></div></div></Modal>}
+  </div>;
+}
+
+function AuthorityRiderPayoutPanel() {
+  const [data, setData] = useState<AuthorityRiderPayoutData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busyId, setBusyId] = useState('');
+  const [statusFilter, setStatusFilter] = useState<RiderPayoutStatus | 'ALL'>('PENDING');
+  const [policyForm, setPolicyForm] = useState({ baseFeeRm: '', percentage: '' });
+  const [settlement, setSettlement] = useState<{ payout: AuthorityRiderPayout; status: Exclude<RiderPayoutStatus, 'PENDING'> } | null>(null);
+  const [settlementReference, setSettlementReference] = useState('');
+  const [settlementNote, setSettlementNote] = useState('');
+
+  function updatePolicyForm(policy: AuthorityRiderPayoutPolicy) {
+    setPolicyForm({
+      baseFeeRm: (policy.baseCents / 100).toFixed(2),
+      percentage: String(policy.percentage),
+    });
+  }
+
+  async function load(successMessage?: string) {
+    setLoading(true);
+    setError('');
+    try {
+      const response = await api<AuthorityRiderPayoutData>('/admin/rider-payouts');
+      setData(response);
+      updatePolicyForm(response.policy);
+      if (successMessage) setNotice(successMessage);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to load rider payout records.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  async function savePolicy(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const baseFeeRm = Number(policyForm.baseFeeRm);
+    const percentage = Number(policyForm.percentage);
+    const baseCents = Math.round(baseFeeRm * 100);
+
+    if (!Number.isFinite(baseFeeRm) || baseFeeRm < 0 || baseFeeRm > 10_000) {
+      setError('Enter a base fee from RM0.00 to RM10,000.00.');
+      return;
+    }
+    if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100) {
+      setError('Enter an order-total share between 0% and 100%.');
+      return;
+    }
+
+    setBusyId('policy');
+    setError('');
+    setNotice('');
+    try {
+      const response = await api<{ policy: AuthorityRiderPayoutPolicy }>('/admin/rider-payout-policy', {
+        method: 'PUT',
+        body: JSON.stringify({ baseCents, percentage }),
+      });
+      setData((current) => current ? { ...current, policy: response.policy } : current);
+      updatePolicyForm(response.policy);
+      setNotice('Future delivery earnings policy saved. Existing payout records were not changed.');
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to save the rider earnings policy.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  function openSettlement(payout: AuthorityRiderPayout, status: Exclude<RiderPayoutStatus, 'PENDING'>) {
+    setSettlement({ payout, status });
+    setSettlementReference(payout.payoutReference || '');
+    setSettlementNote(payout.payoutNote || '');
+  }
+
+  async function updateSettlement(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!settlement) return;
+
+    const { payout, status } = settlement;
+    const reference = settlementReference.trim();
+    const note = settlementNote.trim();
+    const busyKey = `payout-${payout.id}-${status}`;
+    setBusyId(busyKey);
+    setError('');
+    setNotice('');
+
+    try {
+      await api(`/admin/rider-payouts/${payout.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status,
+          ...(reference ? { reference } : {}),
+          ...(note ? { note } : {}),
+        }),
+      });
+      setSettlement(null);
+      setNotice(`${payout.riderName}'s settlement is now ${riderStatusLabel(status).toLowerCase()}.`);
+      await load();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to update this settlement record.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  const payouts = (data?.payouts || []).filter((payout) => statusFilter === 'ALL' || payout.payoutStatus === statusFilter);
+  const summary = data?.summary;
+  const statusCounts = [
+    { status: 'PENDING' as const, label: 'Pending', count: summary?.pendingCount || 0 },
+    { status: 'APPROVED' as const, label: 'Approved', count: summary?.approvedCount || 0 },
+    { status: 'PAID' as const, label: 'Paid', count: summary?.paidCount || 0 },
+    { status: 'VOID' as const, label: 'Voided', count: summary?.voidCount || 0 },
+  ];
+
+  const dateLabel = (value: string | null) => {
+    if (!value) return null;
+    const date = new Date(value);
+    return Number.isNaN(date.valueOf()) ? null : date.toLocaleString('en-MY', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  };
+
+  const actionDescription = settlement?.status === 'APPROVED'
+    ? 'Approve this settlement for payment.'
+    : settlement?.status === 'PAID'
+      ? 'Record that this approved settlement has been paid.'
+      : 'Void this settlement record. This does not reverse the delivered order.';
+
+  return <section className="mx-auto max-w-7xl px-5 pb-10 pt-2 sm:px-8 sm:pb-14" aria-labelledby="rider-payouts-heading">
+    <div className="border-t border-slate-200 pt-10">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Settlement control</p>
+          <h2 id="rider-payouts-heading" className="mt-2 text-3xl font-black tracking-tight">Rider payouts</h2>
+          <p className="mt-2 max-w-3xl text-slate-500">Set the earnings policy for future completed deliveries, then approve and record rider settlements. These controls manage internal payout records only; they do not transfer money.</p>
+        </div>
+        <button type="button" disabled={loading || Boolean(busyId)} className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-ink shadow-sm hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void load('Rider payout records refreshed.')}>{loading ? 'Refreshing…' : 'Refresh payouts'}</button>
+      </div>
+
+      {error && <p className="mt-5 rounded-2xl bg-red-50 p-4 text-sm text-red-700">{error}</p>}
+      {notice && <p className="mt-5 rounded-2xl bg-emerald-50 p-4 text-sm text-emerald-800">{notice}</p>}
+
+      {loading && !data ? <p className="mt-8 text-slate-500">Loading payout records…</p> : <>
+        <div className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <StatusMetric label="Pending review" value={formatMoney(summary?.pendingCents || 0)} style="bg-amber-100 text-amber-800" detail={`${summary?.pendingCount || 0} settlement${summary?.pendingCount === 1 ? '' : 's'} awaiting approval`} />
+          <StatusMetric label="Approved" value={formatMoney(summary?.approvedCents || 0)} style="bg-sky-100 text-sky-800" detail={`${summary?.approvedCount || 0} settlement${summary?.approvedCount === 1 ? '' : 's'} ready to record`} />
+          <StatusMetric label="Paid" value={formatMoney(summary?.paidCents || 0)} style="bg-emerald-100 text-emerald-800" detail={`${summary?.paidCount || 0} recorded payout${summary?.paidCount === 1 ? '' : 's'}`} />
+          <StatusMetric label="Voided" value={formatMoney(summary?.voidCents || 0)} style="bg-red-100 text-red-800" detail={`${summary?.voidCount || 0} excluded settlement${summary?.voidCount === 1 ? '' : 's'}`} />
+        </div>
+
+        <div className="mt-6 grid gap-6 xl:grid-cols-[minmax(290px,0.8fr)_minmax(0,2fr)]">
+          <form className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200" onSubmit={(event) => void savePolicy(event)}>
+            <p className="text-sm font-bold uppercase tracking-[.15em] text-brand">Future delivery earnings</p>
+            <h3 className="mt-1 text-xl font-black">Payout configuration</h3>
+            <p className="mt-2 text-sm leading-6 text-slate-500">Each new completed delivery earns the rider a base fee plus a percentage of the order total.</p>
+            <div className="mt-5 space-y-4">
+              <label className="block text-sm font-bold text-slate-700">Base fee per completed delivery
+                <div className="relative mt-1"><span className="absolute left-4 top-3 text-sm text-slate-500">RM</span><input required className="field !mb-0 !pl-12" type="number" min="0" max="10000" step="0.01" inputMode="decimal" value={policyForm.baseFeeRm} onChange={(event) => setPolicyForm({ ...policyForm, baseFeeRm: event.target.value })} /></div>
+              </label>
+              <label className="block text-sm font-bold text-slate-700">Order-total share
+                <div className="relative mt-1"><input required className="field !mb-0 !pr-12" type="number" min="0" max="100" step="0.01" inputMode="decimal" value={policyForm.percentage} onChange={(event) => setPolicyForm({ ...policyForm, percentage: event.target.value })} /><span className="absolute right-4 top-3 text-sm text-slate-500">%</span></div>
+              </label>
+            </div>
+            <p className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm leading-5 text-amber-900">Changes apply only to deliveries completed after saving. Existing earnings and settlement records stay unchanged.</p>
+            {data?.policy.updatedAt && <p className="mt-3 text-xs text-slate-400">Last updated {dateLabel(data.policy.updatedAt)}</p>}
+            <button type="submit" disabled={Boolean(busyId)} className="mt-5 w-full rounded-xl bg-brand px-4 py-3 text-sm font-bold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60">{busyId === 'policy' ? 'Saving policy…' : 'Save future-delivery policy'}</button>
+          </form>
+
+          <div className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div><p className="text-sm font-bold uppercase tracking-[.15em] text-brand">Settlement ledger</p><h3 className="mt-1 text-xl font-black">Completed delivery earnings</h3><p className="mt-2 text-sm text-slate-500">Review each payout record before marking it as paid.</p></div>
+              <label className="text-sm font-bold text-slate-700">Status
+                <select className="field mt-1 !mb-0 min-w-36 bg-white" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as RiderPayoutStatus | 'ALL')}>
+                  <option value="ALL">All records</option>
+                  {statusCounts.map(({ status, label, count }) => <option key={status} value={status}>{label} ({count})</option>)}
+                </select>
+              </label>
+            </div>
+
+            <div className="mt-5 space-y-3">
+              {payouts.length === 0 ? <p className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-6 text-sm text-slate-500">No {statusFilter === 'ALL' ? '' : riderStatusLabel(statusFilter).toLowerCase() + ' '}payout records to show yet.</p> : payouts.map((payout) => <article key={payout.id} className="rounded-2xl border border-slate-200 p-4 sm:p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div><p className="font-black text-ink">{payout.riderName}</p><p className="mt-1 text-xs text-slate-500">{payout.riderEmail || 'Rider account'} · Order {payout.orderId.slice(0, 8).toUpperCase()}</p></div>
+                  <div className="text-right"><p className="font-black text-brand">{formatMoney(payout.grossCents)}</p><span className={`mt-1 inline-block rounded-full px-2.5 py-1 text-[11px] font-black ${riderStatusStyle(payout.payoutStatus)}`}>{riderStatusLabel(payout.payoutStatus)}</span></div>
+                </div>
+                <div className="mt-4 grid gap-3 rounded-xl bg-slate-50 p-3 text-sm sm:grid-cols-3">
+                  <p><span className="block text-xs font-bold uppercase tracking-wide text-slate-400">Restaurant</span><span className="mt-1 block font-semibold text-slate-700">{payout.restaurantName || 'Restaurant order'}</span></p>
+                  <p><span className="block text-xs font-bold uppercase tracking-wide text-slate-400">Earnings formula</span><span className="mt-1 block font-semibold text-slate-700">{formatMoney(payout.baseCents)} + {formatMoney(payout.variableCents)}</span></p>
+                  <p><span className="block text-xs font-bold uppercase tracking-wide text-slate-400">Earned</span><span className="mt-1 block font-semibold text-slate-700">{dateLabel(payout.earnedAt) || 'Date unavailable'}</span></p>
+                </div>
+                {(payout.payoutReference || payout.payoutNote || payout.paidAt || payout.approvedAt) && <div className="mt-3 space-y-1 text-xs text-slate-500">{payout.approvedAt && <p><span className="font-bold text-slate-700">Approved:</span> {dateLabel(payout.approvedAt)}</p>}{payout.paidAt && <p><span className="font-bold text-slate-700">Recorded paid:</span> {dateLabel(payout.paidAt)}</p>}{payout.payoutReference && <p><span className="font-bold text-slate-700">Reference:</span> {payout.payoutReference}</p>}{payout.payoutNote && <p><span className="font-bold text-slate-700">Note:</span> {payout.payoutNote}</p>}</div>}
+                {(payout.payoutStatus === 'PENDING' || payout.payoutStatus === 'APPROVED') && <div className="mt-4 flex flex-wrap gap-2"><button type="button" disabled={Boolean(busyId)} className="rounded-xl bg-brand px-3 py-2.5 text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-60" onClick={() => openSettlement(payout, payout.payoutStatus === 'PENDING' ? 'APPROVED' : 'PAID')}>{payout.payoutStatus === 'PENDING' ? 'Approve settlement' : 'Mark as paid'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-red-200 px-3 py-2.5 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-60" onClick={() => openSettlement(payout, 'VOID')}>Void record</button></div>}
+              </article>)}
+            </div>
+          </div>
+        </div>
+      </>}
+    </div>
+
+    {settlement && <Modal title={settlement.status === 'APPROVED' ? 'Approve settlement' : settlement.status === 'PAID' ? 'Record payout as paid' : 'Void settlement record'} eyebrow="Rider payout · Settlement record" onClose={() => setSettlement(null)}>
+      <form className="space-y-5" onSubmit={(event) => void updateSettlement(event)}>
+        <div className="rounded-2xl bg-slate-50 p-4 text-sm text-slate-700"><p className="font-black">{settlement.payout.riderName} · {formatMoney(settlement.payout.grossCents)}</p><p className="mt-1">Order {settlement.payout.orderId.slice(0, 8).toUpperCase()} · {settlement.payout.restaurantName || 'Restaurant order'}</p></div>
+        <p className="text-sm leading-6 text-slate-600">{actionDescription} No money is transferred by this action.</p>
+        <label className="block text-sm font-bold text-slate-700">Settlement reference <span className="font-normal text-slate-400">(optional)</span><input className="field mt-1 !mb-0" maxLength={120} value={settlementReference} placeholder="e.g. bank batch or cash receipt reference" onChange={(event) => setSettlementReference(event.target.value)} /></label>
+        <label className="block text-sm font-bold text-slate-700">Internal note <span className="font-normal text-slate-400">(optional)</span><textarea className="field mt-1 min-h-24 !mb-0 resize-y" maxLength={500} value={settlementNote} placeholder="Optional settlement context" onChange={(event) => setSettlementNote(event.target.value)} /></label>
+        <div className="flex flex-col-reverse gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:justify-end"><button type="button" className="rounded-xl px-5 py-3 text-sm font-bold text-slate-600 hover:bg-slate-100" onClick={() => setSettlement(null)}>Cancel</button><button type="submit" disabled={Boolean(busyId)} className={`rounded-xl px-5 py-3 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-60 ${settlement.status === 'VOID' ? 'bg-red-700 hover:bg-red-800' : 'bg-brand hover:bg-emerald-800'}`}>{busyId ? 'Saving…' : settlement.status === 'APPROVED' ? 'Approve settlement' : settlement.status === 'PAID' ? 'Record as paid' : 'Void record'}</button></div>
+      </form>
+    </Modal>}
+  </section>;
+}
+
+function RiderDashboard({ user, onSignOut }: { user: CustomerUser; onSignOut: () => void }) {
+  const [dashboard, setDashboard] = useState<RiderDashboardData | null>(null);
+  const [tab, setTab] = useState<'DISPATCH' | 'ONBOARDING' | 'EARNINGS'>('DISPATCH');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busyId, setBusyId] = useState('');
+  const [deliveryOrder, setDeliveryOrder] = useState<RiderOrder | null>(null);
+  const [deliveryFile, setDeliveryFile] = useState<File | null>(null);
+  const [recipientName, setRecipientName] = useState('');
+  const [deliveryNote, setDeliveryNote] = useState('');
+  const [verificationType, setVerificationType] = useState<RiderDocument['documentType']>('NATIONAL_ID');
+  const [verificationFile, setVerificationFile] = useState<File | null>(null);
+  const [profileForm, setProfileForm] = useState({ emergencyContactName: '', emergencyContactPhone: '' });
+  const [vehicleForm, setVehicleForm] = useState<RiderVehicleForm>(emptyRiderVehicleForm);
+
+  async function loadDashboard(updateForms = false) {
+    const response = await api<RiderDashboardData>('/rider/dashboard');
+    setDashboard(response);
+    if (updateForms) {
+      setProfileForm({
+        emergencyContactName: response.profile.emergencyContactName || '',
+        emergencyContactPhone: response.profile.emergencyContactPhone || '',
+      });
+      const vehicle = response.profile.activeVehicle;
+      setVehicleForm(vehicle ? {
+        vehicleType: vehicle.vehicleType,
+        plateNumber: vehicle.plateNumber || '',
+        make: vehicle.make || '',
+        model: vehicle.model || '',
+        colour: vehicle.colour || '',
+        capacityKg: vehicle.capacityKg ? String(vehicle.capacityKg) : '',
+      } : emptyRiderVehicleForm);
+    }
+  }
+
+  useEffect(() => {
+    loadDashboard(true).catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to load the rider workspace.'));
+  }, []);
+
+  async function act(path: string, successMessage: string, body?: unknown, method = 'POST') {
+    setError('');
+    setNotice('');
+    setBusyId(path);
+    try {
+      await api(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+      await loadDashboard();
+      setNotice(successMessage);
+      return true;
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to update this order.');
+      return false;
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function updateLocation(successMessage = 'Current location updated.') {
+    if (!navigator.geolocation) throw new Error('Location is not supported by this browser.');
+    const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 12_000, maximumAge: 30_000 });
+    });
+    const { coords } = position;
+    return act('/rider/location', successMessage, {
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      accuracyMeters: Number.isFinite(coords.accuracy) ? coords.accuracy : null,
+      headingDegrees: Number.isFinite(coords.heading) ? coords.heading : null,
+      speedMps: Number.isFinite(coords.speed) ? coords.speed : null,
+    });
+  }
+
+  async function setAvailability(nextStatus: 'ONLINE' | 'OFFLINE') {
+    setError('');
+    if (nextStatus === 'ONLINE') {
+      try {
+        const locationUpdated = await updateLocation('Location updated. You are now available for dispatch.');
+        if (!locationUpdated) return;
+      } catch (locationError) {
+        setError(locationError instanceof Error ? `${locationError.message} Allow location access, then try going online again.` : 'Allow location access before going online.');
+        return;
+      }
+    }
+    await act('/rider/availability', nextStatus === 'ONLINE' ? 'You are online and can receive ready orders.' : 'You are offline.', { status: nextStatus }, 'PATCH');
+  }
+
+  async function saveVehicle(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const payload = {
+      vehicleType: vehicleForm.vehicleType,
+      plateNumber: vehicleForm.plateNumber.trim() || null,
+      make: vehicleForm.make.trim(),
+      model: vehicleForm.model.trim(),
+      colour: vehicleForm.colour.trim(),
+      capacityKg: Number(vehicleForm.capacityKg),
+      isActive: true,
+    };
+    const path = dashboard?.profile.activeVehicle ? `/rider/vehicles/${dashboard.profile.activeVehicle.id}` : '/rider/vehicles';
+    await act(path, 'Vehicle details saved. Complete your safety contact, then submit verification.', payload, dashboard?.profile.activeVehicle ? 'PUT' : 'POST');
+  }
+
+  async function saveProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await act('/rider/profile', 'Emergency contact updated.', {
+      emergencyContactName: profileForm.emergencyContactName.trim(),
+      emergencyContactPhone: profileForm.emergencyContactPhone.trim(),
+    }, 'PUT');
+  }
+
+  async function submitVerification(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const prerequisiteError = riderVerificationPrerequisiteError(dashboard?.profile);
+    if (prerequisiteError) {
+      setError(prerequisiteError);
+      return;
+    }
+    if (!verificationFile) {
+      setError('Select an image of the verification document first.');
+      return;
+    }
+    setBusyId('verification');
+    setError('');
+    try {
+      const documentUrl = await fileToDataUrl(verificationFile);
+      await api('/rider/verification/submit', {
+        method: 'POST',
+        body: JSON.stringify({ documents: [{ documentType: verificationType, documentUrl }] }),
+      });
+      await loadDashboard();
+      setVerificationFile(null);
+      setNotice('Verification document submitted. An operations administrator will review it before you can go online.');
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to submit verification.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function removeVerificationDocument(document: RiderDocument) {
+    if (!window.confirm(`Remove the ${riderStatusLabel(document.documentType).toLowerCase()}? You will need to submit rider verification again.`)) return;
+    await act(`/rider/verification/documents/${document.id}`, 'Document removed. Submit verification again for approval.', undefined, 'DELETE');
+  }
+
+  async function cancelVerification() {
+    if (!window.confirm('Cancel verification and clear all uploaded documents? You will need to submit them again.')) return;
+    await act('/rider/verification/cancel', 'Verification cancelled. Submit new documents for approval.', {}, 'POST');
+  }
+
+  async function submitDelivery(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!deliveryOrder || !deliveryFile) {
+      setError('A delivery photo is required before an order can be completed.');
+      return;
+    }
+    setBusyId(`deliver-${deliveryOrder.id}`);
+    setError('');
+    try {
+      const proofImageUrl = await fileToDataUrl(deliveryFile);
+      let location: Record<string, number | null> | undefined;
+      if (navigator.geolocation) {
+        try {
+          const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+            navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 12_000, maximumAge: 30_000 });
+          });
+          location = {
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude,
+            accuracyMeters: Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : null,
+            headingDegrees: Number.isFinite(position.coords.heading) ? position.coords.heading : null,
+            speedMps: Number.isFinite(position.coords.speed) ? position.coords.speed : null,
+          };
+        } catch {
+          // A proof photo remains valid when a device cannot provide a fresh GPS fix.
+        }
+      }
+      await api(`/rider/orders/${deliveryOrder.id}/deliver`, {
+        method: 'POST',
+        body: JSON.stringify({ proofImageUrl, recipientName: recipientName || undefined, note: deliveryNote || undefined, location }),
+      });
+      await loadDashboard();
+      setDeliveryOrder(null);
+      setDeliveryFile(null);
+      setRecipientName('');
+      setDeliveryNote('');
+      setNotice(`Order ${deliveryOrder.id.slice(0, 8).toUpperCase()} delivered. Your earnings have been added as pending payout.`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to complete this delivery.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function openRoute(order: RiderOrder) {
+    setError('');
+    setBusyId(`route-${order.id}`);
+    try {
+      const route = await api<{ routeUrl: string }>(`/rider/orders/${order.id}/route`);
+      window.open(route.routeUrl, '_blank', 'noopener,noreferrer');
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to prepare the route.');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  const profile = dashboard?.profile;
+  const hasActiveDelivery = Boolean(dashboard?.activeOrders.length);
+  const verificationPrerequisiteError = riderVerificationPrerequisiteError(profile);
 
   return (
     <div className="min-h-screen bg-[#f6f7f4] text-ink">
@@ -753,43 +1521,143 @@ function RiderDashboard({ user, onSignOut }: { user: CustomerUser; onSignOut: ()
       </header>
       <main className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-10">
         <p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Rider workspace</p>
-        <h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Deliveries</h1>
-        <p className="mt-2 max-w-xl text-slate-500">Pick up ready orders, then confirm delivery. Complete your current drop-off before taking another pickup.</p>
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h1 className="text-3xl font-black tracking-tight sm:text-4xl">Delivery operations</h1>
+            <p className="mt-2 max-w-2xl text-slate-500">Manage verification, availability, live location, proof-backed deliveries, and your earnings in one controlled workspace.</p>
+          </div>
+          {profile && <button
+            type="button"
+            disabled={Boolean(busyId) || profile.availabilityStatus === 'ON_DELIVERY'}
+            className={`rounded-xl px-5 py-3 text-sm font-black text-white transition disabled:cursor-not-allowed disabled:opacity-60 ${profile.availabilityStatus === 'ONLINE' ? 'bg-slate-800 hover:bg-slate-900' : 'bg-brand hover:bg-emerald-800'}`}
+            onClick={() => void setAvailability(profile.availabilityStatus === 'ONLINE' ? 'OFFLINE' : 'ONLINE')}
+          >
+            {profile.availabilityStatus === 'ON_DELIVERY' ? 'Delivery in progress' : profile.availabilityStatus === 'ONLINE' ? 'Go offline' : 'Go online'}
+          </button>}
+        </div>
         {error && <p className="mt-5 rounded-2xl bg-red-50 p-4 text-sm font-medium text-red-700">{error}</p>}
         {notice && <p className="mt-5 rounded-2xl bg-emerald-50 p-4 text-sm font-medium text-emerald-800">{notice}</p>}
 
-        <section className="mt-8">
-          <h2 className="text-xl font-black">Active delivery</h2>
-          {!active ? <p className="mt-4 text-slate-500">Loading…</p> : active.length === 0 ? (
-            <p className="mt-4 rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-8 text-slate-500">No order in progress. Choose a ready order below.</p>
-          ) : active.map((order) => (
-            <RiderOrderCard
-              key={order.id}
-              order={order}
-              actionLabel={busyId.includes(order.id) ? 'Marking delivered…' : 'Mark delivered'}
-              actionDisabled={Boolean(busyId)}
-              onAction={() => void act(`/rider/orders/${order.id}/deliver`, `Order ${order.id.slice(0, 8).toUpperCase()} delivered.`)}
-            />
-          ))}
-        </section>
+        {!dashboard ? <p className="mt-8 text-slate-500">Loading rider operations…</p> : <>
+          <section className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <StatusMetric label="Verification" value={riderStatusLabel(profile!.verificationStatus)} style={riderStatusStyle(profile!.verificationStatus)} detail={profile!.verificationNote || 'Approval is required before dispatch.'} />
+            <StatusMetric label="Availability" value={riderStatusLabel(profile!.availabilityStatus)} style={riderStatusStyle(profile!.availabilityStatus)} detail={profile!.currentLocationAt ? `Location updated ${new Date(profile!.currentLocationAt).toLocaleTimeString('en-MY', { hour: 'numeric', minute: '2-digit' })}` : 'Location has not been shared yet.'} />
+            <StatusMetric label="Today’s earnings" value={formatMoney(dashboard.earnings.todayGrossCents)} style="bg-brand/10 text-brand" detail={`${dashboard.earnings.todayTripCount} completed trip${dashboard.earnings.todayTripCount === 1 ? '' : 's'}`} />
+            <StatusMetric label="Pending payout" value={formatMoney(dashboard.earnings.pendingCents)} style="bg-amber-100 text-amber-800" detail={`Base ${formatMoney(dashboard.earningPolicy.baseCents)} + ${dashboard.earningPolicy.percentage}% per completed order`} />
+          </section>
 
-        <section className="mt-10">
-          <h2 className="text-xl font-black">Ready for pickup</h2>
-          {!available ? <p className="mt-4 text-slate-500">Loading…</p> : available.length === 0 ? (
-            <p className="mt-4 rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-8 text-slate-500">No ready orders right now. Refresh after a restaurant marks an order ready.</p>
-          ) : available.map((order) => (
-            <RiderOrderCard
-              key={order.id}
-              order={order}
-              actionLabel={busyId.includes(order.id) ? 'Picking up…' : hasActiveDelivery ? 'Finish current delivery first' : 'Pick up'}
-              actionDisabled={Boolean(busyId) || hasActiveDelivery}
-              onAction={() => void act(`/rider/orders/${order.id}/pickup`, `Order ${order.id.slice(0, 8).toUpperCase()} picked up.`)}
-            />
-          ))}
-        </section>
+          <nav className="mt-8 flex flex-wrap gap-2 border-b border-slate-200 pb-4" aria-label="Rider workspace sections">
+            {([
+              ['DISPATCH', 'Dispatch'],
+              ['ONBOARDING', 'Profile & verification'],
+              ['EARNINGS', 'Earnings & trips'],
+            ] as const).map(([value, label]) => <button
+              key={value}
+              type="button"
+              onClick={() => setTab(value)}
+              className={`rounded-full px-4 py-2 text-sm font-bold transition ${tab === value ? 'bg-ink text-white' : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50'}`}
+            >{label}</button>)}
+          </nav>
+
+          {tab === 'DISPATCH' && <>
+            {dashboard.availabilityReason && <div className="mt-6 rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+              <p className="font-black">Dispatch is currently paused</p>
+              <p className="mt-1">{dashboard.availabilityReason}</p>
+              {profile!.verificationStatus !== 'APPROVED' && <button type="button" className="mt-3 font-bold underline" onClick={() => setTab('ONBOARDING')}>Open verification</button>}
+            </div>}
+            <div className="mt-8 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-xl font-black">Assigned orders</h2>
+              <button type="button" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-bold hover:bg-slate-50" disabled={Boolean(busyId)} onClick={() => void updateLocation().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to update location.'))}>Update current location</button>
+            </div>
+            {dashboard.activeOrders.length === 0 ? <p className="mt-4 rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-8 text-slate-500">No delivery is in progress. When you are approved and online, ready orders will appear below.</p> : dashboard.activeOrders.map((order) => (
+              <RiderOrderCard
+                key={order.id}
+                order={order}
+                actionLabel={busyId === `deliver-${order.id}` ? 'Completing delivery…' : 'Record delivery proof'}
+                actionDisabled={Boolean(busyId)}
+                onAction={() => { setDeliveryOrder(order); setRecipientName(order.deliveryAddress?.recipientName || ''); }}
+                routeLabel={busyId === `route-${order.id}` ? 'Preparing route…' : 'Open optimized route'}
+                onRoute={() => void openRoute(order)}
+              />
+            ))}
+
+            <section className="mt-10">
+              <h2 className="text-xl font-black">Ready for pickup</h2>
+              <p className="mt-1 text-sm text-slate-500">Only approved riders with an active vehicle and online status can claim orders.</p>
+              {dashboard.availableOrders.length === 0 ? <p className="mt-4 rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-8 text-slate-500">No ready orders are available right now.</p> : dashboard.availableOrders.map((order) => (
+                <RiderOrderCard
+                  key={order.id}
+                  order={order}
+                  actionLabel={busyId.includes(order.id) ? 'Accepting…' : hasActiveDelivery ? 'Finish current delivery first' : 'Accept and pick up'}
+                  actionDisabled={Boolean(busyId) || hasActiveDelivery}
+                  onAction={() => void act(`/rider/orders/${order.id}/pickup`, `Order ${order.id.slice(0, 8).toUpperCase()} is assigned to you.`, undefined, 'POST')}
+                />
+              ))}
+            </section>
+          </>}
+
+          {tab === 'ONBOARDING' && <section className="mt-8 grid gap-6 xl:grid-cols-2">
+            <article className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div><p className="text-sm font-bold uppercase tracking-[.15em] text-brand">Verification</p><h2 className="mt-1 text-xl font-black">Rider approval</h2></div>
+                <span className={`rounded-full px-3 py-1 text-xs font-black ${riderStatusStyle(profile!.verificationStatus)}`}>{riderStatusLabel(profile!.verificationStatus)}</span>
+              </div>
+              <p className="mt-3 text-sm leading-6 text-slate-600">Save a complete active vehicle and emergency contact before uploading your supporting document. Operations reviews each submission before dispatch access is enabled.</p>
+              {profile!.verificationNote && <p className="mt-4 rounded-xl bg-slate-100 p-3 text-sm text-slate-700"><span className="font-bold">Operations note:</span> {profile!.verificationNote}</p>}
+              {verificationPrerequisiteError && <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"><p className="font-bold">Complete your application profile</p><p className="mt-1 leading-6">{verificationPrerequisiteError}</p></div>}
+              <div className="mt-5 space-y-2">
+                {dashboard.documents.length === 0 ? <p className="text-sm text-slate-500">No documents submitted yet.</p> : dashboard.documents.map((document) => <div key={document.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 px-4 py-3 text-sm"><div><span className="font-semibold">{riderStatusLabel(document.documentType)}</span><span className={`ml-3 rounded-full px-2.5 py-1 text-xs font-bold ${riderStatusStyle(document.status)}`}>{riderStatusLabel(document.status)}</span></div><button type="button" disabled={Boolean(busyId)} className="text-xs font-bold text-red-700 hover:underline disabled:opacity-60" onClick={() => void removeVerificationDocument(document)}>Remove</button></div>)}
+              </div>
+              <form className="mt-5 space-y-3 border-t border-slate-100 pt-5" onSubmit={(event) => void submitVerification(event)}>
+                <label className="block text-sm font-bold text-slate-700">Document type<select className="field mt-1 w-full" value={verificationType} onChange={(event) => setVerificationType(event.target.value as RiderDocument['documentType'])}><option value="NATIONAL_ID">National ID</option><option value="DRIVING_LICENSE">Driving licence</option><option value="VEHICLE_REGISTRATION">Vehicle registration</option><option value="INSURANCE">Insurance</option></select></label>
+                <label className="block text-sm font-bold text-slate-700">Document image<input required accept="image/png,image/jpeg,image/webp" type="file" className="mt-1 block w-full text-sm text-slate-600" onChange={(event) => setVerificationFile(event.target.files?.[0] || null)} /></label>
+                <button type="submit" disabled={busyId === 'verification' || Boolean(verificationPrerequisiteError)} className="rounded-xl bg-ink px-4 py-3 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-60">{busyId === 'verification' ? 'Submitting…' : verificationPrerequisiteError ? 'Complete required details first' : 'Submit for review'}</button>
+              </form>
+              {dashboard.documents.length > 0 && <button type="button" disabled={Boolean(busyId)} className="mt-4 text-sm font-bold text-red-700 hover:underline disabled:opacity-60" onClick={() => void cancelVerification()}>Cancel submission and clear uploaded documents</button>}
+            </article>
+
+            <div className="space-y-6">
+              <form className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200" onSubmit={(event) => void saveVehicle(event)}>
+                <p className="text-sm font-bold uppercase tracking-[.15em] text-brand">Vehicle information</p>
+                <h2 className="mt-1 text-xl font-black">Active delivery vehicle</h2>
+                <p className="mt-2 text-sm leading-6 text-slate-500"><span className="font-bold text-red-700">*</span> All vehicle details are required for rider verification. Only scooters and motorcycles are supported.</p>
+                <div className="mt-5 grid gap-3 sm:grid-cols-2">
+                  <label className="text-sm font-bold text-slate-700">Vehicle type <span className="text-red-700">*</span><select required className="field mt-1 w-full" value={vehicleForm.vehicleType} onChange={(event) => setVehicleForm({ ...vehicleForm, vehicleType: event.target.value as RiderVehicle['vehicleType'] })}><option value="SCOOTER">Scooter</option><option value="MOTORCYCLE">Motorcycle</option></select></label>
+                  <label className="text-sm font-bold text-slate-700">Vehicle registration number <span className="text-red-700">*</span><input required minLength={2} maxLength={20} autoComplete="off" placeholder="e.g. WXY 1234" className="field mt-1 w-full" value={vehicleForm.plateNumber} onChange={(event) => setVehicleForm({ ...vehicleForm, plateNumber: event.target.value.toUpperCase() })} /></label>
+                  <label className="text-sm font-bold text-slate-700">Make <span className="text-red-700">*</span><input required minLength={1} maxLength={60} autoComplete="off" placeholder="e.g. Honda" className="field mt-1 w-full" value={vehicleForm.make} onChange={(event) => setVehicleForm({ ...vehicleForm, make: event.target.value })} /></label>
+                  <label className="text-sm font-bold text-slate-700">Model <span className="text-red-700">*</span><input required minLength={1} maxLength={60} autoComplete="off" placeholder="e.g. Wave 125i" className="field mt-1 w-full" value={vehicleForm.model} onChange={(event) => setVehicleForm({ ...vehicleForm, model: event.target.value })} /></label>
+                  <label className="text-sm font-bold text-slate-700">Colour <span className="text-red-700">*</span><input required minLength={1} maxLength={40} autoComplete="off" placeholder="e.g. Black" className="field mt-1 w-full" value={vehicleForm.colour} onChange={(event) => setVehicleForm({ ...vehicleForm, colour: event.target.value })} /></label>
+                  <label className="text-sm font-bold text-slate-700">Carrying capacity (kg) <span className="text-red-700">*</span><input required min="0.1" max="5000" step="0.1" type="number" inputMode="decimal" placeholder="e.g. 20" className="field mt-1 w-full" value={vehicleForm.capacityKg} onChange={(event) => setVehicleForm({ ...vehicleForm, capacityKg: event.target.value })} /></label>
+                </div>
+                <button type="submit" disabled={Boolean(busyId)} className="mt-5 rounded-xl bg-brand px-4 py-3 text-sm font-bold text-white disabled:opacity-60">Save active vehicle</button>
+              </form>
+
+              <form className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200" onSubmit={(event) => void saveProfile(event)}>
+                <p className="text-sm font-bold uppercase tracking-[.15em] text-brand">Safety contact</p>
+                <h2 className="mt-1 text-xl font-black">Emergency contact</h2>
+                <p className="mt-2 text-sm leading-6 text-slate-500">Provide a contact we can reach in an emergency. Both fields are required for rider verification.</p>
+                <div className="mt-5 grid gap-3 sm:grid-cols-2"><label className="text-sm font-bold text-slate-700">Full name <span className="text-red-700">*</span><input required minLength={2} maxLength={100} autoComplete="name" placeholder="Emergency contact name" className="field mt-1 w-full" value={profileForm.emergencyContactName} onChange={(event) => setProfileForm({ ...profileForm, emergencyContactName: event.target.value })} /></label><label className="text-sm font-bold text-slate-700">Phone number <span className="text-red-700">*</span><input required minLength={5} maxLength={30} type="tel" inputMode="tel" autoComplete="tel" placeholder="e.g. +60 12-345 6789" className="field mt-1 w-full" value={profileForm.emergencyContactPhone} onChange={(event) => setProfileForm({ ...profileForm, emergencyContactPhone: event.target.value })} /></label></div>
+                <button type="submit" disabled={Boolean(busyId)} className="mt-5 rounded-xl border border-sage px-4 py-3 text-sm font-bold text-ink hover:bg-sage disabled:opacity-60">Save emergency contact</button>
+              </form>
+            </div>
+          </section>}
+
+          {tab === 'EARNINGS' && <section className="mt-8 space-y-6">
+            <div className="grid gap-4 md:grid-cols-3"><StatusMetric label="This week" value={formatMoney(dashboard.earnings.weekGrossCents)} style="bg-brand/10 text-brand" detail="Completed delivery earnings" /><StatusMetric label="Pending payout" value={formatMoney(dashboard.earnings.pendingCents)} style="bg-amber-100 text-amber-800" detail="Awaiting settlement" /><StatusMetric label="Daily trips" value={String(dashboard.earnings.todayTripCount)} style="bg-sky-100 text-sky-800" detail="Completed today" /></div>
+            <div className="grid gap-6 xl:grid-cols-2">
+              <article className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200"><p className="text-sm font-bold uppercase tracking-[.15em] text-brand">Earnings ledger</p><h2 className="mt-1 text-xl font-black">Recent completed deliveries</h2><div className="mt-5 space-y-3">{(dashboard.recentEarnings || []).length === 0 ? <p className="text-sm text-slate-500">Completed deliveries will appear here with their payout status.</p> : (dashboard.recentEarnings || []).map((earning) => <div key={earning.id} className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 p-4"><div><p className="font-bold">{earning.restaurantName || 'Restaurant order'}</p><p className="mt-1 text-xs text-slate-500">Order {earning.orderId.slice(0, 8).toUpperCase()} · {new Date(earning.earnedAt).toLocaleDateString('en-MY', { day: 'numeric', month: 'short' })}</p></div><div className="text-right"><p className="font-black text-brand">{formatMoney(earning.grossCents)}</p><span className={`mt-1 inline-block rounded-full px-2 py-1 text-[11px] font-black ${riderStatusStyle(earning.payoutStatus)}`}>{riderStatusLabel(earning.payoutStatus)}</span></div></div>)}</div></article>
+              <article className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200"><p className="text-sm font-bold uppercase tracking-[.15em] text-brand">Daily trips</p><h2 className="mt-1 text-xl font-black">Last seven days</h2><div className="mt-5 space-y-3">{dashboard.trips.length === 0 ? <p className="text-sm text-slate-500">Your daily trip history will appear after the first delivery.</p> : dashboard.trips.map((trip) => <div key={trip.date} className="flex items-center justify-between rounded-xl border border-slate-200 p-4"><div><p className="font-bold">{new Date(`${trip.date}T00:00:00`).toLocaleDateString('en-MY', { weekday: 'short', day: 'numeric', month: 'short' })}</p><p className="mt-1 text-xs text-slate-500">{trip.tripCount} completed trip{trip.tripCount === 1 ? '' : 's'}</p></div><p className="font-black text-brand">{formatMoney(trip.grossCents)}</p></div>)}</div></article>
+            </div>
+          </section>}
+        </>}
       </main>
+      {deliveryOrder && <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/50 p-4"><form className="max-h-[90vh] w-full max-w-lg overflow-auto rounded-3xl bg-white p-6 shadow-2xl" onSubmit={(event) => void submitDelivery(event)}><div className="flex items-start justify-between gap-4"><div><p className="text-sm font-bold uppercase tracking-[.15em] text-brand">Delivery proof</p><h2 className="mt-1 text-2xl font-black">Complete order</h2><p className="mt-2 text-sm text-slate-500">Order {deliveryOrder.id.slice(0, 8).toUpperCase()} cannot be completed without a delivery photo.</p></div><button type="button" className="text-2xl text-slate-500" onClick={() => setDeliveryOrder(null)} aria-label="Close">×</button></div><div className="mt-5 space-y-4"><label className="block text-sm font-bold text-slate-700">Delivery photo *<input required accept="image/png,image/jpeg,image/webp" type="file" className="mt-1 block w-full text-sm text-slate-600" onChange={(event) => setDeliveryFile(event.target.files?.[0] || null)} /></label><label className="block text-sm font-bold text-slate-700">Received by<input className="field mt-1 w-full" value={recipientName} onChange={(event) => setRecipientName(event.target.value)} placeholder="Customer or recipient name" /></label><label className="block text-sm font-bold text-slate-700">Delivery note (optional)<textarea className="field mt-1 min-h-24 w-full" value={deliveryNote} onChange={(event) => setDeliveryNote(event.target.value)} placeholder="Safe-drop detail, handover note, or exception" /></label></div><div className="mt-6 flex justify-end gap-3"><button type="button" className="rounded-xl px-4 py-3 text-sm font-bold text-slate-600" onClick={() => setDeliveryOrder(null)}>Cancel</button><button type="submit" disabled={busyId === `deliver-${deliveryOrder.id}`} className="rounded-xl bg-brand px-4 py-3 text-sm font-bold text-white disabled:opacity-60">{busyId === `deliver-${deliveryOrder.id}` ? 'Recording…' : 'Record proof & complete'}</button></div></form></div>}
     </div>
   );
+}
+
+function StatusMetric({ label, value, detail, style }: { label: string; value: string; detail: string; style: string }) {
+  return <article className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200"><p className="text-xs font-bold uppercase tracking-[.14em] text-slate-500">{label}</p><p className={`mt-3 inline-block rounded-full px-3 py-1.5 text-base font-black ${style}`}>{value}</p><p className="mt-3 text-xs leading-5 text-slate-500">{detail}</p></article>;
 }
 
 function RiderOrderCard({
@@ -797,11 +1665,15 @@ function RiderOrderCard({
   actionLabel,
   actionDisabled,
   onAction,
+  routeLabel,
+  onRoute,
 }: {
   order: RiderOrder;
   actionLabel: string;
   actionDisabled: boolean;
   onAction: () => void;
+  routeLabel?: string;
+  onRoute?: () => void;
 }) {
   return (
     <article className="mt-4 rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200 sm:p-6">
@@ -813,6 +1685,7 @@ function RiderOrderCard({
         </div>
         <p className="text-lg font-black text-brand">{formatMoney(order.totalCents)}</p>
       </div>
+      <p className="mt-2 text-sm font-semibold text-slate-600">Payment: {paymentMethodLabel(order.paymentMethod)}</p>
       <div className="mt-4 grid gap-4 sm:grid-cols-2">
         <p className="text-sm text-slate-600"><span className="font-bold text-ink">Customer.</span> {order.customerName}{order.customerPhone ? ` · ${order.customerPhone}` : ''}</p>
         <p className="text-sm text-slate-600"><span className="font-bold text-ink">Deliver to.</span> {order.deliveryAddress?.recipientName ? `${order.deliveryAddress.recipientName} · ` : ''}{formatDeliveryAddress(order.deliveryAddress)}</p>
@@ -822,14 +1695,17 @@ function RiderOrderCard({
           <li key={`${order.id}-${item.itemName}-${index}`}>{item.quantity} × {item.itemName}</li>
         ))}
       </ul>
-      <button
-        type="button"
-        className="mt-5 w-full rounded-xl bg-brand px-4 py-3 font-bold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
-        disabled={actionDisabled}
-        onClick={onAction}
-      >
-        {actionLabel}
-      </button>
+      <div className="mt-5 grid gap-3 sm:grid-cols-2">
+        {onRoute && <button type="button" className="rounded-xl border border-sage bg-sage/20 px-4 py-3 font-bold text-ink transition hover:bg-sage" onClick={onRoute}>{routeLabel}</button>}
+        <button
+          type="button"
+          className={`${onRoute ? '' : 'sm:col-span-2'} rounded-xl bg-brand px-4 py-3 font-bold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50`}
+          disabled={actionDisabled}
+          onClick={onAction}
+        >
+          {actionLabel}
+        </button>
+      </div>
     </article>
   );
 }
@@ -973,6 +1849,7 @@ function RestaurantOrderCard({
           <span className="text-lg font-black text-brand">{formatMoney(order.totalCents)}</span>
         </div>
       </div>
+      <p className="mt-2 text-sm font-semibold text-slate-600">Payment: {paymentMethodLabel(order.paymentMethod)}</p>
       <div className="mt-5 grid gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2">
         <p className="text-sm text-slate-600"><span className="font-bold text-ink">Customer.</span> {order.customerName}{order.customerPhone ? ` · ${order.customerPhone}` : ''}</p>
         <p className="text-sm text-slate-600"><span className="font-bold text-ink">Deliver to.</span> {order.deliveryAddress?.recipientName ? `${order.deliveryAddress.recipientName} · ` : ''}{formatDeliveryAddress(order.deliveryAddress)}</p>
@@ -1477,8 +2354,16 @@ function DiscountEditor({ discount, basePriceCents, onChange }: { discount: Menu
   return <section className="rounded-2xl border border-rose-100 bg-rose-50/50 p-5"><div className="flex items-start justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-rose-600">Promotion</p><h3 className="mt-1 text-lg font-black">Item discount</h3><p className="mt-1 text-sm text-slate-500">Set a live or scheduled promotional price for this item.</p></div><label className="flex items-center gap-2 text-sm font-bold text-slate-700"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Enable</label></div>{discount && <div className="mt-5 grid gap-4 sm:grid-cols-2"><label className="block text-sm font-bold text-slate-700">Discount type<select className="field mt-1 !mb-0 bg-white" value={discount.discountType} onChange={(event) => onChange({ ...discount, discountType: event.target.value as MenuDiscount['discountType'], value: event.target.value === 'PERCENTAGE' ? Math.min(discount.value, 100) : discount.value })}><option value="PERCENTAGE">Percentage off</option><option value="FIXED_AMOUNT">Fixed amount off</option></select></label>{discount.discountType === 'PERCENTAGE' ? <label className="block text-sm font-bold text-slate-700">Percentage<input className="field mt-1 !mb-0" type="number" min="1" max="100" value={discount.value} onChange={(event) => onChange({ ...discount, value: Number(event.target.value) })} /></label> : <MoneyInput label="Amount off" cents={discount.value} onChange={(value) => onChange({ ...discount, value })} />}<label className="block text-sm font-bold text-slate-700">Starts<input className="field mt-1 !mb-0" type="datetime-local" value={toLocalControlValue(discount.startsAt)} onChange={(event) => onChange({ ...discount, startsAt: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Ends <span className="font-normal text-slate-400">(optional)</span><input className="field mt-1 !mb-0" type="datetime-local" value={toLocalControlValue(discount.endsAt)} onChange={(event) => onChange({ ...discount, endsAt: event.target.value || null })} /></label><label className="flex items-center gap-2 text-sm font-bold text-slate-700 sm:col-span-2"><input type="checkbox" checked={discount.isActive} onChange={(event) => onChange({ ...discount, isActive: event.target.checked })} /> Promotion is active</label><p className="sm:col-span-2 rounded-xl bg-white px-4 py-3 text-sm font-bold text-rose-700">Customer price: {money.format((discount.discountType === 'PERCENTAGE' ? Math.max(0, Math.round(basePriceCents * (1 - discount.value / 100))) : Math.max(0, basePriceCents - discount.value)) / 100)}</p></div>}</section>;
 }
 
-function Modal({ title, children, onClose, wide = false }: { title: string; children: ReactNode; onClose: () => void; wide?: boolean }) {
-  return <div className="fixed inset-0 z-50 flex items-end bg-ink/40 p-0 sm:items-center sm:justify-center sm:p-6"><div className={`max-h-[94vh] w-full overflow-y-auto rounded-t-3xl bg-white p-5 shadow-2xl sm:rounded-3xl sm:p-7 ${wide ? 'sm:max-w-4xl' : 'sm:max-w-xl'}`} role="dialog" aria-modal="true" aria-label={title}><div className="mb-6 flex items-start justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Menu editor</p><h2 className="mt-1 text-2xl font-black">{title}</h2></div><button type="button" className="grid h-9 w-9 place-items-center rounded-full text-xl text-slate-500 hover:bg-slate-100" aria-label="Close" onClick={onClose}>×</button></div>{children}</div></div>;
+function Modal({ title, children, onClose, wide = false, eyebrow = 'Menu editor' }: { title: string; children: ReactNode; onClose: () => void; wide?: boolean; eyebrow?: string }) {
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', closeOnEscape);
+    return () => document.removeEventListener('keydown', closeOnEscape);
+  }, [onClose]);
+
+  return <div className="fixed inset-0 z-50 flex items-end bg-ink/40 p-0 sm:items-center sm:justify-center sm:p-6"><div className={`max-h-[94vh] w-full overflow-y-auto rounded-t-3xl bg-white p-5 shadow-2xl sm:rounded-3xl sm:p-7 ${wide ? 'sm:max-w-4xl' : 'sm:max-w-xl'}`} role="dialog" aria-modal="true" aria-label={title}><div className="mb-6 flex items-start justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">{eyebrow}</p><h2 className="mt-1 text-2xl font-black">{title}</h2></div><button type="button" className="grid h-9 w-9 place-items-center rounded-full text-xl text-slate-500 hover:bg-slate-100" aria-label="Close" onClick={onClose}>×</button></div>{children}</div></div>;
 }
 
 function ModalActions({ saving, submitLabel, onClose }: { saving: boolean; submitLabel: string; onClose: () => void }) {
@@ -1487,16 +2372,61 @@ function ModalActions({ saving, submitLabel, onClose }: { saving: boolean; submi
 
 function CustomerDashboard({
   user,
+  onNavigate,
   onUserRefresh,
   onSignOut,
 }: {
   user: CustomerUser;
+  onNavigate: (path: string) => void;
   onUserRefresh: () => void;
   onSignOut: () => void;
 }) {
   const [tab, setTab] = useState('overview');
   const [unreadNotifications, setUnreadNotifications] = useState(0);
-  const tabs = ['overview', 'restaurants', 'addresses', 'orders', 'notifications', 'favorites', 'payments', 'reviews', 'loyalty'];
+  const [checkoutNotice, setCheckoutNotice] = useState('');
+  const tabs = ['overview', 'restaurants', 'addresses', 'orders', 'support', 'notifications', 'favorites', 'payments', 'reviews', 'loyalty'];
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const checkout = params.get('checkout');
+    const sessionId = params.get('session_id');
+    const orderId = params.get('order');
+    if (!checkout) return;
+    window.history.replaceState({}, '', window.location.pathname);
+    let active = true;
+    void (async () => {
+      if (checkout === 'success') {
+        if (sessionId) {
+          try {
+            await api('/orders/stripe/sync', { method: 'POST', body: JSON.stringify({ sessionId }) });
+          } catch {
+            /* Webhook may already have marked the order paid. */
+          }
+        }
+        if (active) {
+          setTab('orders');
+          setCheckoutNotice('Payment received. Your order is with the restaurant.');
+        }
+        return;
+      }
+      if (checkout === 'cancelled') {
+        if (orderId) {
+          try {
+            await api(`/orders/${orderId}/cancel-unpaid`, { method: 'POST' });
+          } catch {
+            /* Order may already have expired. */
+          }
+        }
+        if (active) {
+          setTab('restaurants');
+          setCheckoutNotice('Stripe checkout was cancelled. No payment was taken.');
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     api<{ unreadCount: number }>('/notifications')
@@ -1509,6 +2439,7 @@ function CustomerDashboard({
       <header className="flex items-center justify-between border-b border-sage bg-white px-6 py-5">
         <Brand />
         <div className="flex items-center gap-2">
+          {user.isAuthorityAdmin && <button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold transition hover:bg-sage" onClick={() => onNavigate('/authority/riders')}>Authority workspace</button>}
           <button type="button" className="relative grid h-10 w-10 place-items-center rounded-full border border-sage text-lg text-brand transition hover:bg-sage" aria-label="Open notifications" onClick={() => setTab('notifications')}>
             ◔
             {unreadNotifications > 0 && <span className="absolute -right-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-black text-white">{unreadNotifications > 9 ? '9+' : unreadNotifications}</span>}
@@ -1537,11 +2468,13 @@ function CustomerDashboard({
         <section className="min-w-0 flex-1">
           <p className="text-sm text-slate-500">Welcome back</p>
           <h1 className="mb-5 text-4xl font-black">{user.fullName}</h1>
+          {checkoutNotice && <p className="mb-5 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">{checkoutNotice}</p>}
           {!user.emailVerified && <VerificationBanner email={user.email} />}
           {tab === 'overview' && <Overview user={user} />}
           {tab === 'restaurants' && <RestaurantMenuPanel />}
           {tab === 'addresses' && <AddressesPanel />}
           {tab === 'orders' && <OrdersPanel />}
+          {tab === 'support' && <CustomerSupportPanel />}
           {tab === 'notifications' && <NotificationsPanel />}
           {tab === 'favorites' && <FavoritesPanel />}
           {tab === 'payments' && <PaymentsPanel />}

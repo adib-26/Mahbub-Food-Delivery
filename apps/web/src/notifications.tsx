@@ -1,8 +1,22 @@
 import { useEffect, useState } from 'react';
 import { api } from './api';
+import { ReviewForm, reviewTargetLabel, type ReviewTarget } from './reviewForm';
 
 type Category = 'ORDER_UPDATE' | 'PROMOTION' | 'OPERATIONAL';
 type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'ORDER_CANCELLED' | 'PROMOTION';
+
+type ReviewStatus = {
+  available: boolean;
+  reviewed: boolean;
+};
+
+type NotificationMetadata = {
+  reviewTargets?: ReviewTarget[];
+  reviewStatus?: {
+    restaurant?: ReviewStatus;
+    rider?: ReviewStatus;
+  } | null;
+};
 
 type NotificationRecord = {
   id: string;
@@ -11,6 +25,8 @@ type NotificationRecord = {
   title: string;
   message: string;
   orderId: string | null;
+  metadata?: NotificationMetadata | null;
+  reviewStatus?: NotificationMetadata['reviewStatus'];
   readAt: string | null;
   createdAt: string;
 };
@@ -48,6 +64,35 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : 'Something went wrong. Please try again.';
 }
 
+function reviewTargetsForNotification(notification: NotificationRecord) {
+  if (notification.type !== 'DELIVERED' || !notification.orderId) return [];
+  const reviewStatus = notification.reviewStatus ?? notification.metadata?.reviewStatus;
+  const targets: ReviewTarget[] = notification.metadata?.reviewTargets
+    || (reviewStatus ? (['RESTAURANT', 'RIDER'] as const).filter((target) => (target === 'RESTAURANT' ? reviewStatus.restaurant : reviewStatus.rider)?.available) : ['RESTAURANT']);
+  return targets.filter((target) => {
+    const status = target === 'RESTAURANT'
+      ? reviewStatus?.restaurant
+      : reviewStatus?.rider;
+    return !status || (status.available && !status.reviewed);
+  });
+}
+
+function withCompletedReview(notification: NotificationRecord, target: ReviewTarget): NotificationRecord {
+  const key = target === 'RESTAURANT' ? 'restaurant' : 'rider';
+  const reviewStatus = {
+    ...(notification.reviewStatus ?? notification.metadata?.reviewStatus),
+    [key]: { available: true, reviewed: true },
+  };
+  return {
+    ...notification,
+    reviewStatus,
+    metadata: {
+      ...notification.metadata,
+      reviewStatus,
+    },
+  };
+}
+
 function relativeTime(value: string) {
   const seconds = Math.round((new Date(value).getTime() - Date.now()) / 1000);
   const absolute = Math.abs(seconds);
@@ -83,6 +128,7 @@ export function NotificationsPanel() {
   const [saved, setSaved] = useState(false);
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
+  const [reviewing, setReviewing] = useState<{ notificationId: string; orderId: string; target: ReviewTarget } | null>(null);
   const [pushPermission, setPushPermission] = useState<NotificationPermission>(() => typeof window !== 'undefined' && 'Notification' in window ? window.Notification.permission : 'default');
 
   async function loadNotifications() {
@@ -176,7 +222,58 @@ export function NotificationsPanel() {
     </section>
 
     <InlineError message={error} />
-    <section className="rounded-2xl bg-white p-5 shadow-sm sm:p-6"><div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"><div><h3 className="text-xl font-black">Recent activity</h3><p className="mt-1 text-sm text-slate-500">A single timeline across every notification channel.</p></div><div className="flex gap-1 rounded-xl bg-cream p-1" role="tablist" aria-label="Notification filters">{([['ALL', 'All'], ['ORDER_UPDATE', 'Orders'], ['PROMOTION', 'Promotions'], ['OPERATIONAL', 'Alerts']] as const).map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={filter === value} className={`rounded-lg px-3 py-2 text-xs font-bold transition ${filter === value ? 'bg-white text-brand shadow-sm' : 'text-slate-500 hover:text-ink'}`} onClick={() => setFilter(value)}>{label}</button>)}</div></div><div className="mt-5">{loading ? <p className="py-8 text-center text-sm text-slate-500">Loading your notification feed…</p> : filtered.length === 0 ? <div className="rounded-2xl border border-dashed border-slate-200 bg-cream px-5 py-8 text-center"><p className="font-bold text-ink">You’re all caught up</p><p className="mt-1 text-sm text-slate-500">New order activity and offers will appear here automatically.</p></div> : <div className="divide-y divide-slate-100">{filtered.map((notification) => <article key={notification.id} className={`flex gap-4 py-4 first:pt-0 last:pb-0 ${notification.readAt ? 'opacity-75' : ''}`}><Glyph type={notification.type} /><div className="min-w-0 flex-1"><div className="flex flex-wrap items-start justify-between gap-2"><div><div className="flex items-center gap-2"><h4 className="font-black">{notification.title}</h4>{!notification.readAt && <span className="h-2 w-2 rounded-full bg-brand" aria-label="Unread" />}</div><p className="mt-1 text-sm leading-6 text-slate-600">{notification.message}</p></div><time className="shrink-0 text-xs font-semibold text-slate-400">{relativeTime(notification.createdAt)}</time></div><div className="mt-3 flex flex-wrap items-center gap-2"><span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">{typeMeta[notification.type].label}</span>{notification.orderId && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-500">Order {notification.orderId.slice(0, 8).toUpperCase()}</span>}{!notification.readAt && <button type="button" className="text-xs font-bold text-brand hover:underline" onClick={() => void markRead(notification.id)}>Mark read</button>}</div></div></article>)}</div>}</div></section>
+    <section className="rounded-2xl bg-white p-5 shadow-sm sm:p-6">
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+        <div><h3 className="text-xl font-black">Recent activity</h3><p className="mt-1 text-sm text-slate-500">A single timeline across every notification channel.</p></div>
+        <div className="flex gap-1 rounded-xl bg-cream p-1" role="tablist" aria-label="Notification filters">
+          {([['ALL', 'All'], ['ORDER_UPDATE', 'Orders'], ['PROMOTION', 'Promotions'], ['OPERATIONAL', 'Alerts']] as const).map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={filter === value} className={`rounded-lg px-3 py-2 text-xs font-bold transition ${filter === value ? 'bg-white text-brand shadow-sm' : 'text-slate-500 hover:text-ink'}`} onClick={() => setFilter(value)}>{label}</button>)}
+        </div>
+      </div>
+      <div className="mt-5">
+        {loading ? <p className="py-8 text-center text-sm text-slate-500">Loading your notification feed…</p> : filtered.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-slate-200 bg-cream px-5 py-8 text-center"><p className="font-bold text-ink">You’re all caught up</p><p className="mt-1 text-sm text-slate-500">New order activity and offers will appear here automatically.</p></div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {filtered.map((notification) => {
+              const reviewTargets = reviewTargetsForNotification(notification);
+              const activeReview = reviewing?.notificationId === notification.id ? reviewing : null;
+              return (
+                <article key={notification.id} className={`flex gap-4 py-4 first:pt-0 last:pb-0 ${notification.readAt ? 'opacity-75' : ''}`}>
+                  <Glyph type={notification.type} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div><div className="flex items-center gap-2"><h4 className="font-black">{notification.title}</h4>{!notification.readAt && <span className="h-2 w-2 rounded-full bg-brand" aria-label="Unread" />}</div><p className="mt-1 text-sm leading-6 text-slate-600">{notification.message}</p></div>
+                      <time className="shrink-0 text-xs font-semibold text-slate-400">{relativeTime(notification.createdAt)}</time>
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-2"><span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">{typeMeta[notification.type].label}</span>{notification.orderId && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-500">Order {notification.orderId.slice(0, 8).toUpperCase()}</span>}{!notification.readAt && <button type="button" className="text-xs font-bold text-brand hover:underline" onClick={() => void markRead(notification.id)}>Mark read</button>}</div>
+                    {activeReview ? (
+                      <div className="mt-4">
+                        <ReviewForm
+                          orderId={activeReview.orderId}
+                          target={activeReview.target}
+                          onDone={() => {
+                            setReviewing(null);
+                            setNotifications((current) => current.map((item) => item.id === notification.id ? withCompletedReview(item, activeReview.target) : item));
+                          }}
+                          onCancel={() => setReviewing(null)}
+                        />
+                      </div>
+                    ) : reviewTargets.length > 0 ? (
+                      <div className="mt-4 rounded-xl border border-emerald-100 bg-emerald-50 p-3">
+                        <p className="text-sm font-bold text-emerald-950">Your order is delivered. How did it go?</p>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {reviewTargets.map((target) => <button key={target} type="button" className="rounded-lg bg-white px-3 py-2 text-xs font-bold text-brand shadow-sm ring-1 ring-emerald-200 hover:bg-emerald-100" onClick={() => { setReviewing({ notificationId: notification.id, orderId: notification.orderId!, target }); if (!notification.readAt) void markRead(notification.id); }}>Rate {reviewTargetLabel(target)}</button>)}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </section>
 
     <section className="rounded-2xl bg-white p-5 shadow-sm sm:p-6">
       <form onSubmit={(event) => { event.preventDefault(); void savePreferences(); }}>

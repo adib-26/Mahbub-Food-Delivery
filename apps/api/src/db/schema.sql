@@ -1,14 +1,68 @@
 CREATE EXTENSION IF NOT EXISTS pgcrypto; CREATE EXTENSION IF NOT EXISTS citext;
 DO $$ BEGIN CREATE TYPE user_role AS ENUM ('CUSTOMER','RESTAURANT','RIDER','ADMIN'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE order_status AS ENUM ('PENDING','CONFIRMED','PREPARING','READY','PICKED_UP','DELIVERED','CANCELLED'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), email CITEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, full_name TEXT NOT NULL, phone TEXT, role user_role NOT NULL DEFAULT 'CUSTOMER', email_verified_at TIMESTAMPTZ, loyalty_points INT NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), email CITEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, full_name TEXT NOT NULL, phone TEXT, role user_role NOT NULL DEFAULT 'CUSTOMER', is_authority_admin BOOLEAN NOT NULL DEFAULT false, email_verified_at TIMESTAMPTZ, loyalty_points INT NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_authority_admin BOOLEAN NOT NULL DEFAULT false;
+-- Authority access is an additional capability, not a replacement for the user's customer account.
+UPDATE users SET is_authority_admin=true, role='CUSTOMER', updated_at=now() WHERE role='ADMIN';
 CREATE TABLE IF NOT EXISTS auth_tokens (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('VERIFY_EMAIL','RESET_PASSWORD','REFRESH')), expires_at TIMESTAMPTZ NOT NULL, consumed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS auth_tokens_lookup_idx ON auth_tokens(token_hash, type);
 CREATE TABLE IF NOT EXISTS addresses (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, label TEXT NOT NULL, recipient_name TEXT NOT NULL, phone TEXT NOT NULL, line1 TEXT NOT NULL, line2 TEXT, city TEXT NOT NULL, state TEXT, postal_code TEXT NOT NULL, country TEXT NOT NULL DEFAULT 'Malaysia', is_default BOOLEAN NOT NULL DEFAULT false, latitude DOUBLE PRECISION, longitude DOUBLE PRECISION, created_at TIMESTAMPTZ NOT NULL DEFAULT now()); ALTER TABLE addresses ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION; ALTER TABLE addresses ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION; CREATE UNIQUE INDEX IF NOT EXISTS one_default_address ON addresses(user_id) WHERE is_default;
 CREATE TABLE IF NOT EXISTS favorites (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, restaurant_id UUID NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(user_id, restaurant_id));
 CREATE TABLE IF NOT EXISTS orders (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), status order_status NOT NULL DEFAULT 'PENDING', total_cents INT NOT NULL CHECK(total_cents >= 0), created_at TIMESTAMPTZ NOT NULL DEFAULT now()); CREATE INDEX IF NOT EXISTS orders_user_created_idx ON orders(user_id, created_at DESC);
-CREATE TABLE IF NOT EXISTS payment_methods (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, provider TEXT NOT NULL, provider_payment_method_id TEXT NOT NULL, brand TEXT, last4 CHAR(4), exp_month SMALLINT, exp_year SMALLINT, is_default BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE(provider, provider_payment_method_id)); CREATE UNIQUE INDEX IF NOT EXISTS one_default_payment_method ON payment_methods(user_id) WHERE is_default;
-CREATE TABLE IF NOT EXISTS reviews (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), restaurant_id UUID NOT NULL, order_id UUID NOT NULL REFERENCES orders(id), rating SMALLINT NOT NULL CHECK(rating BETWEEN 1 AND 5), comment TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE(user_id, order_id, restaurant_id));
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'CASH';
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='orders_payment_method_check') THEN ALTER TABLE orders ADD CONSTRAINT orders_payment_method_check CHECK (payment_method IN ('CASH','STRIPE')); END IF; END $$;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'NOT_REQUIRED';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS stripe_checkout_session_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS stripe_payment_intent_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+UPDATE orders SET payment_status='PAID', paid_at=COALESCE(paid_at, created_at) WHERE payment_method='STRIPE' AND payment_status='NOT_REQUIRED';
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='orders_payment_status_check') THEN ALTER TABLE orders ADD CONSTRAINT orders_payment_status_check CHECK (payment_status IN ('UNPAID','PAID','NOT_REQUIRED')); END IF; END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS orders_stripe_checkout_session_idx ON orders(stripe_checkout_session_id) WHERE stripe_checkout_session_id IS NOT NULL;
+-- A delivered order may receive one restaurant review and one rider review. The
+-- recipient is kept on the review row so historical ratings remain attributable
+-- even when an order is later archived.
+CREATE TABLE IF NOT EXISTS reviews (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id),
+  restaurant_id UUID,
+  rider_user_id UUID REFERENCES users(id),
+  order_id UUID NOT NULL REFERENCES orders(id),
+  target_type TEXT NOT NULL DEFAULT 'RESTAURANT' CONSTRAINT reviews_target_type_check CHECK(target_type IN ('RESTAURANT','RIDER')),
+  rating SMALLINT NOT NULL CHECK(rating BETWEEN 1 AND 5),
+  comment TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT reviews_recipient_check CHECK(
+    (target_type='RESTAURANT' AND restaurant_id IS NOT NULL AND rider_user_id IS NULL)
+    OR (target_type='RIDER' AND rider_user_id IS NOT NULL AND restaurant_id IS NULL)
+  ),
+  UNIQUE(user_id, order_id, restaurant_id)
+);
+-- Migrate the original restaurant-only review table without losing review history.
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS rider_user_id UUID REFERENCES users(id);
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS target_type TEXT;
+UPDATE reviews SET target_type='RESTAURANT' WHERE target_type IS NULL;
+ALTER TABLE reviews ALTER COLUMN target_type SET DEFAULT 'RESTAURANT';
+ALTER TABLE reviews ALTER COLUMN target_type SET NOT NULL;
+ALTER TABLE reviews ALTER COLUMN restaurant_id DROP NOT NULL;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='reviews_target_type_check') THEN
+    ALTER TABLE reviews ADD CONSTRAINT reviews_target_type_check CHECK(target_type IN ('RESTAURANT','RIDER'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='reviews_recipient_check') THEN
+    ALTER TABLE reviews ADD CONSTRAINT reviews_recipient_check CHECK(
+      (target_type='RESTAURANT' AND restaurant_id IS NOT NULL AND rider_user_id IS NULL)
+      OR (target_type='RIDER' AND rider_user_id IS NOT NULL AND restaurant_id IS NULL)
+    );
+  END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS reviews_user_order_rider_idx
+  ON reviews(user_id, order_id, rider_user_id) WHERE rider_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS reviews_order_user_target_idx
+  ON reviews(order_id, user_id, target_type);
+-- Supports the latest public restaurant feedback feed without scanning rider reviews.
+CREATE INDEX IF NOT EXISTS reviews_restaurant_public_idx
+  ON reviews(restaurant_id, created_at DESC) WHERE target_type='RESTAURANT';
 CREATE TABLE IF NOT EXISTS loyalty_ledger (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, points INT NOT NULL, reason TEXT NOT NULL, order_id UUID REFERENCES orders(id), created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS restaurants (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), name TEXT NOT NULL, cuisine TEXT NOT NULL, city TEXT NOT NULL DEFAULT 'Kuala Lumpur', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 DO $$ BEGIN CREATE TYPE restaurant_status AS ENUM ('OPEN','BUSY','CLOSED'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -122,6 +176,146 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_address JSONB;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 CREATE INDEX IF NOT EXISTS orders_restaurant_status_idx ON orders(restaurant_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS orders_rider_status_idx ON orders(rider_user_id, status, created_at DESC);
+-- Keeps the global dispatch queue fast as the number of delivered orders grows.
+CREATE INDEX IF NOT EXISTS orders_dispatch_ready_idx ON orders(updated_at ASC)
+  WHERE status='READY' AND rider_user_id IS NULL;
+-- Rider operations. These records deliberately keep operational status separate from
+-- authentication so an administrator can suspend or verify a rider without changing
+-- their account role.
+CREATE TABLE IF NOT EXISTS rider_profiles (
+  user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  verification_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK(verification_status IN ('DRAFT','PENDING','APPROVED','REJECTED','SUSPENDED')),
+  availability_status TEXT NOT NULL DEFAULT 'OFFLINE' CHECK(availability_status IN ('OFFLINE','ONLINE','ON_DELIVERY')),
+  emergency_contact_name TEXT,
+  emergency_contact_phone TEXT,
+  current_latitude DOUBLE PRECISION CHECK(current_latitude BETWEEN -90 AND 90),
+  current_longitude DOUBLE PRECISION CHECK(current_longitude BETWEEN -180 AND 180),
+  current_location_accuracy_meters NUMERIC(8,2) CHECK(current_location_accuracy_meters IS NULL OR current_location_accuracy_meters >= 0),
+  current_location_at TIMESTAMPTZ,
+  verification_submitted_at TIMESTAMPTZ,
+  verified_at TIMESTAMPTZ,
+  verified_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  verification_note TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Backfill riders created before the operations profile was introduced.
+INSERT INTO rider_profiles(user_id)
+SELECT id FROM users WHERE role='RIDER'
+ON CONFLICT (user_id) DO NOTHING;
+CREATE INDEX IF NOT EXISTS rider_profiles_availability_idx ON rider_profiles(verification_status, availability_status);
+
+CREATE TABLE IF NOT EXISTS rider_vehicles (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  rider_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  vehicle_type TEXT NOT NULL CHECK(vehicle_type IN ('SCOOTER','MOTORCYCLE')),
+  plate_number TEXT,
+  make TEXT,
+  model TEXT,
+  colour TEXT,
+  capacity_kg NUMERIC(8,2) CHECK(capacity_kg IS NULL OR capacity_kg > 0),
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS rider_vehicles_one_active_idx ON rider_vehicles(rider_user_id) WHERE is_active;
+CREATE UNIQUE INDEX IF NOT EXISTS rider_vehicles_plate_idx ON rider_vehicles(UPPER(plate_number)) WHERE plate_number IS NOT NULL;
+-- Keep legacy vehicle rows readable while preventing them from remaining active.
+UPDATE rider_profiles
+SET verification_status='DRAFT', availability_status='OFFLINE', verification_submitted_at=NULL,
+    verified_at=NULL, verified_by_user_id=NULL,
+    verification_note='A scooter or motorcycle is required. Please update your vehicle details and submit verification again.', updated_at=now()
+WHERE user_id IN (SELECT rider_user_id FROM rider_vehicles WHERE vehicle_type NOT IN ('SCOOTER','MOTORCYCLE') AND is_active);
+UPDATE rider_vehicles SET is_active=false WHERE vehicle_type NOT IN ('SCOOTER','MOTORCYCLE') AND is_active;
+ALTER TABLE rider_vehicles DROP CONSTRAINT IF EXISTS rider_vehicles_vehicle_type_check;
+ALTER TABLE rider_vehicles ADD CONSTRAINT rider_vehicles_vehicle_type_check
+  CHECK(vehicle_type IN ('SCOOTER','MOTORCYCLE','BICYCLE','CAR','VAN'));
+
+CREATE TABLE IF NOT EXISTS rider_verification_documents (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  rider_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  document_type TEXT NOT NULL CHECK(document_type IN ('NATIONAL_ID','DRIVING_LICENSE','VEHICLE_REGISTRATION','INSURANCE')),
+  document_url TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','APPROVED','REJECTED')),
+  reviewed_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at TIMESTAMPTZ,
+  review_note TEXT,
+  expires_at DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(rider_user_id, document_type)
+);
+CREATE INDEX IF NOT EXISTS rider_verification_documents_review_idx ON rider_verification_documents(status, created_at);
+
+CREATE TABLE IF NOT EXISTS rider_location_history (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  rider_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  latitude DOUBLE PRECISION NOT NULL CHECK(latitude BETWEEN -90 AND 90),
+  longitude DOUBLE PRECISION NOT NULL CHECK(longitude BETWEEN -180 AND 180),
+  accuracy_meters NUMERIC(8,2) CHECK(accuracy_meters IS NULL OR accuracy_meters >= 0),
+  heading_degrees NUMERIC(6,2) CHECK(heading_degrees IS NULL OR heading_degrees BETWEEN 0 AND 360),
+  speed_mps NUMERIC(8,3) CHECK(speed_mps IS NULL OR speed_mps >= 0),
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS rider_location_history_rider_time_idx ON rider_location_history(rider_user_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS delivery_proofs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id UUID NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+  rider_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  proof_url TEXT NOT NULL,
+  recipient_name TEXT,
+  note TEXT,
+  latitude DOUBLE PRECISION CHECK(latitude BETWEEN -90 AND 90),
+  longitude DOUBLE PRECISION CHECK(longitude BETWEEN -180 AND 180),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS delivery_proofs_rider_time_idx ON delivery_proofs(rider_user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS rider_earnings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id UUID NOT NULL UNIQUE REFERENCES orders(id) ON DELETE RESTRICT,
+  rider_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  base_cents INT NOT NULL CHECK(base_cents >= 0),
+  variable_cents INT NOT NULL CHECK(variable_cents >= 0),
+  gross_cents INT NOT NULL CHECK(gross_cents >= 0),
+  payout_status TEXT NOT NULL DEFAULT 'PENDING' CHECK(payout_status IN ('PENDING','APPROVED','PAID','VOID')),
+  earned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  paid_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK(gross_cents = base_cents + variable_cents)
+);
+-- A singleton policy is deliberately kept in the database rather than only in
+-- process environment variables. This makes the authority-configured amount
+-- durable across deployments, while the API supplies the initial value from
+-- the legacy environment variables when the row is first needed.
+CREATE TABLE IF NOT EXISTS rider_payout_policy (
+  singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK(singleton),
+  base_cents INT NOT NULL CHECK(base_cents >= 0 AND base_cents <= 1000000),
+  percentage NUMERIC(5,2) NOT NULL CHECK(percentage >= 0 AND percentage <= 100),
+  updated_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Keep payout processing auditable. No bank transfer is initiated by these
+-- fields; they record the operations settlement decision and reference.
+ALTER TABLE rider_earnings ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE rider_earnings ADD COLUMN IF NOT EXISTS approved_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE rider_earnings ADD COLUMN IF NOT EXISTS paid_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE rider_earnings ADD COLUMN IF NOT EXISTS voided_at TIMESTAMPTZ;
+ALTER TABLE rider_earnings ADD COLUMN IF NOT EXISTS voided_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE rider_earnings ADD COLUMN IF NOT EXISTS payout_reference TEXT;
+ALTER TABLE rider_earnings ADD COLUMN IF NOT EXISTS payout_note TEXT;
+ALTER TABLE rider_earnings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+-- Backfill timestamps for installations that already recorded an approved or
+-- paid earning before settlement auditing was introduced.
+UPDATE rider_earnings SET approved_at=COALESCE(approved_at, earned_at)
+WHERE payout_status IN ('APPROVED','PAID') AND approved_at IS NULL;
+UPDATE rider_earnings SET paid_at=COALESCE(paid_at, earned_at)
+WHERE payout_status='PAID' AND paid_at IS NULL;
+CREATE INDEX IF NOT EXISTS rider_earnings_rider_time_idx ON rider_earnings(rider_user_id, earned_at DESC);
+CREATE INDEX IF NOT EXISTS rider_earnings_payout_idx ON rider_earnings(payout_status, earned_at);
+
 CREATE TABLE IF NOT EXISTS coupons (
   code CITEXT PRIMARY KEY,
   restaurant_id UUID REFERENCES restaurants(id) ON DELETE CASCADE,
@@ -192,6 +386,35 @@ CREATE INDEX IF NOT EXISTS notifications_user_created_idx ON notifications(user_
 CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications(user_id, read_at) WHERE read_at IS NULL;
 ALTER TABLE notifications DROP CONSTRAINT IF EXISTS notifications_type_check;
 ALTER TABLE notifications ADD CONSTRAINT notifications_type_check CHECK(type IN ('ORDER_PLACED','ORDER_ACCEPTED','RIDER_ASSIGNED','DELIVERED','ORDER_CANCELLED','PROMOTION'));
+-- Customer support is kept independently from notifications so cases are
+-- durable, assignable, auditable and always linked to the affected order.
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  customer_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  order_id UUID REFERENCES orders(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','IN_PROGRESS','RESOLVED','CLOSED')),
+  priority TEXT NOT NULL DEFAULT 'NORMAL' CHECK(priority IN ('LOW','NORMAL','HIGH','URGENT')),
+  subject TEXT NOT NULL CHECK(char_length(subject) BETWEEN 3 AND 160),
+  assigned_authority_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  last_customer_message_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_staff_message_at TIMESTAMPTZ,
+  resolved_at TIMESTAMPTZ,
+  resolved_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS support_tickets_customer_time_idx ON support_tickets(customer_user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS support_tickets_queue_idx ON support_tickets(status, priority, updated_at ASC);
+CREATE INDEX IF NOT EXISTS support_tickets_order_idx ON support_tickets(order_id) WHERE order_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS support_ticket_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  ticket_id UUID NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+  author_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  body TEXT NOT NULL CHECK(char_length(body) BETWEEN 1 AND 4000),
+  is_internal BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS support_ticket_messages_ticket_time_idx ON support_ticket_messages(ticket_id, created_at);
 CREATE TABLE IF NOT EXISTS notification_deliveries (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   notification_id UUID NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,

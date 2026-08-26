@@ -1,5 +1,6 @@
 import { Component, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from './api';
+import { ReviewForm, reviewTargetLabel, type ReviewTarget } from './reviewForm';
 import {
   addMapPin,
   clearMapPin,
@@ -36,6 +37,7 @@ type Restaurant = {
   id: string; name: string; description?: string | null; cuisine: string; cuisineCategories?: string[]; businessHours?: Record<string, { open: string; close: string; closed?: boolean }>;
   city: string; isFavorite: boolean; logoUrl?: string | null; bannerUrl?: string | null;
   status?: 'OPEN' | 'BUSY' | 'CLOSED'; deliveryRadiusKm?: number; minimumOrderCents?: number;
+  reviewSummary?: { averageRating: number | null; reviewCount: number };
 };
 
 type PublicMenuOption = { id: string; name: string; priceCents: number };
@@ -46,29 +48,37 @@ type PublicMenuItem = {
   variations: PublicChoiceGroup[]; addOnGroups: PublicChoiceGroup[];
 };
 type PublicMenuCategory = { id: string; name: string; description?: string | null; items: PublicMenuItem[] };
-type RestaurantMenu = { restaurant: Restaurant; categories: PublicMenuCategory[] };
+type PublicRestaurantReview = {
+  id: string;
+  rating: number;
+  comment: string | null;
+  createdAt: string;
+  reviewerName: string;
+};
+type RestaurantMenu = { restaurant: Restaurant; categories: PublicMenuCategory[]; reviews?: PublicRestaurantReview[] };
 type CartLine = { key: string; item: PublicMenuItem; quantity: number; variationOptionIds: string[]; addOnIds: string[] };
+type OrderPaymentMethod = 'CASH' | 'STRIPE';
 
 type Order = {
   id: string;
   status: string;
+  paymentMethod?: OrderPaymentMethod;
+  paymentStatus?: 'UNPAID' | 'PAID' | 'NOT_REQUIRED';
+  paidAt?: string | null;
   totalCents: number;
   discountCents?: number;
   couponCode?: string | null;
   createdAt: string;
+  updatedAt?: string;
   restaurantId: string | null;
   restaurantName: string | null;
+  riderName?: string | null;
+  riderUserId?: string | null;
   reviewed: boolean;
-};
-
-type PaymentMethod = {
-  id: string;
-  provider: string;
-  brand: string | null;
-  last4: string | null;
-  expMonth: number | null;
-  expYear: number | null;
-  isDefault: boolean;
+  restaurantReviewed?: boolean;
+  riderReviewed?: boolean;
+  canReviewRestaurant?: boolean;
+  canReviewRider?: boolean;
 };
 
 type Review = {
@@ -77,6 +87,8 @@ type Review = {
   comment: string | null;
   createdAt: string;
   restaurantName: string | null;
+  target?: ReviewTarget;
+  targetName?: string | null;
 };
 
 type LedgerEntry = { points: number; reason: string; orderId: string | null; createdAt: string };
@@ -969,11 +981,61 @@ function cartLineUnitPrice(line: CartLine) {
   return line.item.currentPriceCents + allItemOptions(line.item).filter((option) => selected.has(option.id)).reduce((sum, option) => sum + option.priceCents, 0);
 }
 
+function RestaurantCustomerReviews({ restaurant, reviews }: { restaurant: Restaurant; reviews: PublicRestaurantReview[] }) {
+  const calculatedAverage = reviews.length ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length : 0;
+  const suppliedAverage = Number(restaurant.reviewSummary?.averageRating);
+  const suppliedCount = Number(restaurant.reviewSummary?.reviewCount);
+  const averageRating = Math.max(0, Math.min(5, Number.isFinite(suppliedAverage) ? suppliedAverage : calculatedAverage));
+  const reviewCount = Number.isFinite(suppliedCount) && suppliedCount >= 0 ? suppliedCount : reviews.length;
+
+  return (
+    <section className="mb-6 overflow-hidden rounded-2xl border border-sage bg-white" aria-labelledby="restaurant-customer-reviews">
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-sage bg-slate-50 px-4 py-4">
+        <div>
+          <h3 id="restaurant-customer-reviews" className="text-lg font-black text-ink">Customer reviews</h3>
+          <p className="mt-1 text-sm text-slate-500">Feedback from customers after a delivered order.</p>
+        </div>
+        {reviewCount > 0 && (
+          <div className="flex items-baseline gap-1.5 rounded-xl bg-amber-50 px-3 py-2 text-amber-900" aria-label={`${averageRating.toFixed(1)} out of 5 stars from ${reviewCount} customer ${reviewCount === 1 ? 'review' : 'reviews'}`}>
+            <span aria-hidden="true" className="text-lg text-amber-500">★</span>
+            <span className="text-lg font-black">{averageRating.toFixed(1)}</span>
+            <span className="text-xs font-semibold text-amber-800">({reviewCount} {reviewCount === 1 ? 'review' : 'reviews'})</span>
+          </div>
+        )}
+      </header>
+      {reviews.length === 0 ? (
+        <p className="px-4 py-5 text-sm text-slate-500">No customer reviews yet.</p>
+      ) : (
+        <div className="grid gap-px bg-sage sm:grid-cols-2">
+          {reviews.map((review) => (
+            <article key={review.id} className="bg-white p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="font-bold text-ink">{review.reviewerName || 'Customer'}</p>
+                  <p className="mt-0.5 text-xs font-semibold uppercase tracking-wide text-slate-400">Delivered order review</p>
+                </div>
+                <div className="shrink-0 text-right">
+                  <Stars rating={Math.max(1, Math.min(5, Math.round(review.rating)))} />
+                  <p className="mt-1 text-xs text-slate-400">{formatDate(review.createdAt)}</p>
+                </div>
+              </div>
+              {review.comment && <p className="mt-3 text-sm leading-6 text-slate-600">{review.comment}</p>}
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function RestaurantMenuPanel() {
   const [restaurants, setRestaurants] = useState<Restaurant[] | null>(null);
+  const [orders, setOrders] = useState<Order[] | null>(null);
   const [addresses, setAddresses] = useState<Address[] | null>(null);
   const [loyaltyRewards, setLoyaltyRewards] = useState<LoyaltyReward[]>([]);
   const [selectedAddressId, setSelectedAddressId] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<OrderPaymentMethod>('CASH');
+  const [stripeEnabled, setStripeEnabled] = useState(false);
   const [menu, setMenu] = useState<RestaurantMenu | null>(null);
   const [menuLoading, setMenuLoading] = useState(false);
   const [customizing, setCustomizing] = useState<PublicMenuItem | null>(null);
@@ -982,17 +1044,24 @@ export function RestaurantMenuPanel() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [placing, setPlacing] = useState(false);
+  const [reviewingRestaurantOrderId, setReviewingRestaurantOrderId] = useState<string | null>(null);
 
   useEffect(() => {
     api<{ restaurants: Restaurant[] }>('/restaurants')
       .then((response) => setRestaurants(response.restaurants))
       .catch((requestError) => setError(errorMessage(requestError)));
+    api<{ orders: Order[] }>('/orders')
+      .then((response) => setOrders(response.orders))
+      .catch(() => undefined);
     api<{ addresses: Address[] }>('/addresses')
       .then((response) => {
         setAddresses(response.addresses);
         setSelectedAddressId(response.addresses.find((address) => address.is_default)?.id || response.addresses[0]?.id || '');
       })
       .catch((requestError) => setError(errorMessage(requestError)));
+    api<{ stripeEnabled: boolean }>('/billing/config')
+      .then((response) => setStripeEnabled(Boolean(response.stripeEnabled)))
+      .catch(() => setStripeEnabled(false));
     api<LoyaltyData>('/loyalty')
       .then((response) => setLoyaltyRewards(response.rewards))
       .catch((requestError) => setError(errorMessage(requestError)));
@@ -1027,35 +1096,120 @@ export function RestaurantMenuPanel() {
       setError('Add a delivery address in Account → Addresses before placing this order.');
       return;
     }
+    if (paymentMethod === 'STRIPE' && !stripeEnabled) {
+      setError('Stripe checkout is not available right now.');
+      return;
+    }
     const enteredCouponCode = couponCode.trim();
     setError(''); setNotice(''); setPlacing(true);
     try {
-      const { order } = await api<{ order: Order }>('/orders', {
+      const response = await api<{ order: Order; checkoutUrl?: string }>('/orders', {
         method: 'POST',
         body: JSON.stringify({
           items: cart.map((line) => ({ menuItemId: line.item.id, quantity: line.quantity, variationOptionIds: line.variationOptionIds, addOnIds: line.addOnIds })),
           addressId: selectedAddressId,
           couponCode: enteredCouponCode || undefined,
+          paymentMethod,
         }),
       });
+      if (response.checkoutUrl) {
+        window.location.assign(response.checkoutUrl);
+        return;
+      }
       setCart([]);
       setCouponCode('');
       if (enteredCouponCode) setLoyaltyRewards((current) => current.filter((reward) => reward.code.toUpperCase() !== enteredCouponCode.toUpperCase()));
-      setNotice(`Order placed at ${menu.restaurant.name}. Order ${order.id.slice(0, 8).toUpperCase()} is pending confirmation.${order.discountCents ? ` ${formatMoney(order.discountCents)} discount applied.` : ''}`);
+      setNotice(`Order placed at ${menu.restaurant.name} with cash on delivery. Order ${response.order.id.slice(0, 8).toUpperCase()} is pending confirmation.${response.order.discountCents ? ` ${formatMoney(response.order.discountCents)} discount applied.` : ''}`);
     } catch (requestError) { setError(errorMessage(requestError)); } finally { setPlacing(false); }
   }
 
   const cartTotal = cart.reduce((sum, line) => sum + cartLineUnitPrice(line) * line.quantity, 0);
-  return <PanelShell title={menu ? menu.restaurant.name : 'Browse restaurants'} subtitle={menu ? 'Choose items from the menu. Prices are calculated from the restaurant’s live catalogue.' : 'Choose a restaurant, browse its live menu, and add dishes to your cart.'}>
-    <InlineError message={error} />
-    {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">{notice}</p>}
-    {!menu ? (!restaurants ? <p className="text-slate-500">Loading restaurants…</p> : <div className="grid gap-4 md:grid-cols-2">{restaurants.map((restaurant) => <button key={restaurant.id} type="button" className="group overflow-hidden rounded-2xl border border-sage text-left transition hover:border-brand hover:shadow-sm" onClick={() => void openRestaurant(restaurant)}><div className="h-24 bg-gradient-to-br from-brand to-emerald-700">{restaurant.bannerUrl && <img src={restaurant.bannerUrl} alt="" className="h-full w-full object-cover" />}</div><div className="relative p-5"><div className="absolute -top-8 grid h-14 w-14 place-items-center overflow-hidden rounded-2xl border-4 border-white bg-sage font-black text-brand">{restaurant.logoUrl ? <img src={restaurant.logoUrl} alt="" className="h-full w-full object-cover" /> : restaurant.name.slice(0, 1)}</div><div className="ml-16"><p className="font-black group-hover:text-brand">{restaurant.name}</p><p className="mt-1 text-sm text-slate-500">{restaurantCuisine(restaurant)} · {restaurant.city}</p></div><div className="mt-4 flex flex-wrap gap-2 text-xs font-bold"><span className={`rounded-full px-2.5 py-1 ${restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{restaurant.status === 'OPEN' ? 'Open' : restaurant.status === 'BUSY' ? 'Busy' : 'Closed'}</span>{restaurant.minimumOrderCents !== undefined && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-600">Min. {formatMoney(restaurant.minimumOrderCents)}</span>}</div></div></button>)}</div>) : <div>
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><button type="button" className="text-sm font-bold text-brand hover:underline" onClick={() => { setMenu(null); setCart([]); setCouponCode(''); setNotice(''); }}>← All restaurants</button><span className={`rounded-full px-3 py-1 text-xs font-bold ${menu.restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : menu.restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{menu.restaurant.status === 'OPEN' ? 'Open for orders' : menu.restaurant.status === 'BUSY' ? 'Busy — longer wait' : 'Closed'}</span></div>
-      <div className="mb-6 grid gap-4 rounded-2xl border border-sage bg-cream p-4 sm:grid-cols-[minmax(0,1fr)_minmax(260px,340px)]"><div><p className="text-sm font-bold uppercase tracking-[.14em] text-brand">{restaurantCuisine(menu.restaurant)}</p>{menu.restaurant.description && <p className="mt-2 text-sm text-slate-600">{menu.restaurant.description}</p>}<p className="mt-2 text-sm font-semibold text-slate-500">Minimum order: {formatMoney(menu.restaurant.minimumOrderCents || 0)}</p></div><div><p className="mb-2 text-sm font-black text-ink">Business hours</p><RestaurantHours hours={menu.restaurant.businessHours} /></div></div>
-      {menuLoading ? <p className="py-10 text-center text-slate-500">Loading menu…</p> : <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]"><div className="space-y-7">{menu.categories.length === 0 ? <EmptyState>This restaurant has not published menu items yet.</EmptyState> : menu.categories.map((category) => <section key={category.id}><div className="mb-3"><h3 className="text-xl font-black">{category.name}</h3>{category.description && <p className="text-sm text-slate-500">{category.description}</p>}</div><div className="grid gap-3 sm:grid-cols-2">{category.items.map((item) => <button key={item.id} type="button" className="flex gap-3 rounded-2xl border border-sage p-3 text-left transition hover:border-brand hover:shadow-sm" onClick={() => setCustomizing(item)}><div className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1)}</div><div className="min-w-0 flex-1"><p className="font-bold">{item.name}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{item.description || 'Made fresh to order.'}</p><div className="mt-2 flex items-center gap-2"><span className="font-black text-brand">{formatMoney(item.currentPriceCents)}</span>{item.currentPriceCents < item.basePriceCents && <span className="text-xs text-slate-400 line-through">{formatMoney(item.basePriceCents)}</span>}</div><p className="mt-1 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min</p></div></button>)}</div></section>)}</div><CustomerCart cart={cart} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartTotal} couponCode={couponCode} loyaltyRewards={loyaltyRewards} placing={placing} onAddressChange={setSelectedAddressId} onCouponChange={setCouponCode} onUpdate={(key, quantity) => setCart((current) => quantity === 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity } : line))} onCheckout={() => void checkout()} /></div>}
-    </div>}
-    {customizing && <MenuItemCustomizer item={customizing} onClose={() => setCustomizing(null)} onAdd={addLine} />}
-  </PanelShell>;
+  const restaurantOrdersForReview = menu
+    ? (orders || []).filter((order) => order.status === 'DELIVERED' && order.restaurantId === menu.restaurant.id && canReviewOrderTarget(order, 'RESTAURANT'))
+    : [];
+  return (
+    <PanelShell
+      title={menu ? menu.restaurant.name : 'Browse restaurants'}
+      subtitle={menu ? 'Choose items from the menu. Prices are calculated from the restaurant’s live catalogue.' : 'Choose a restaurant, browse its live menu, and add dishes to your cart.'}
+    >
+      <InlineError message={error} />
+      {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">{notice}</p>}
+      {!menu ? (
+        !restaurants ? <p className="text-slate-500">Loading restaurants…</p> : (
+          <div className="grid gap-4 md:grid-cols-2">
+            {restaurants.map((restaurant) => (
+              <button key={restaurant.id} type="button" className="group overflow-hidden rounded-2xl border border-sage text-left transition hover:border-brand hover:shadow-sm" onClick={() => void openRestaurant(restaurant)}>
+                <div className="h-24 bg-gradient-to-br from-brand to-emerald-700">{restaurant.bannerUrl && <img src={restaurant.bannerUrl} alt="" className="h-full w-full object-cover" />}</div>
+                <div className="relative p-5">
+                  <div className="absolute -top-8 grid h-14 w-14 place-items-center overflow-hidden rounded-2xl border-4 border-white bg-sage font-black text-brand">{restaurant.logoUrl ? <img src={restaurant.logoUrl} alt="" className="h-full w-full object-cover" /> : restaurant.name.slice(0, 1)}</div>
+                  <div className="ml-16"><p className="font-black group-hover:text-brand">{restaurant.name}</p><p className="mt-1 text-sm text-slate-500">{restaurantCuisine(restaurant)} · {restaurant.city}</p></div>
+                  <div className="mt-4 flex flex-wrap gap-2 text-xs font-bold"><span className={`rounded-full px-2.5 py-1 ${restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{restaurant.status === 'OPEN' ? 'Open' : restaurant.status === 'BUSY' ? 'Busy' : 'Closed'}</span>{restaurant.minimumOrderCents !== undefined && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-600">Min. {formatMoney(restaurant.minimumOrderCents)}</span>}</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        )
+      ) : (
+        <div>
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <button type="button" className="text-sm font-bold text-brand hover:underline" onClick={() => { setMenu(null); setCart([]); setCouponCode(''); setNotice(''); setReviewingRestaurantOrderId(null); }}>← All restaurants</button>
+            <span className={`rounded-full px-3 py-1 text-xs font-bold ${menu.restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : menu.restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{menu.restaurant.status === 'OPEN' ? 'Open for orders' : menu.restaurant.status === 'BUSY' ? 'Busy — longer wait' : 'Closed'}</span>
+          </div>
+          <div className="mb-6 grid gap-4 rounded-2xl border border-sage bg-cream p-4 sm:grid-cols-[minmax(0,1fr)_minmax(260px,340px)]">
+            <div><p className="text-sm font-bold uppercase tracking-[.14em] text-brand">{restaurantCuisine(menu.restaurant)}</p>{menu.restaurant.description && <p className="mt-2 text-sm text-slate-600">{menu.restaurant.description}</p>}<p className="mt-2 text-sm font-semibold text-slate-500">Minimum order: {formatMoney(menu.restaurant.minimumOrderCents || 0)}</p></div>
+            <div><p className="mb-2 text-sm font-black text-ink">Business hours</p><RestaurantHours hours={menu.restaurant.businessHours} /></div>
+          </div>
+          <RestaurantCustomerReviews restaurant={menu.restaurant} reviews={menu.reviews || []} />
+          {restaurantOrdersForReview.length > 0 && (
+            <section className="mb-6 rounded-2xl border border-amber-200 bg-amber-50 p-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2"><div><p className="font-black text-amber-950">Share feedback for {menu.restaurant.name}</p><p className="mt-1 text-sm text-amber-900">You have {restaurantOrdersForReview.length} delivered {restaurantOrdersForReview.length === 1 ? 'order' : 'orders'} awaiting a restaurant review.</p></div><span className="rounded-full bg-white px-2.5 py-1 text-xs font-bold text-amber-800">Delivered orders</span></div>
+              <div className="mt-4 grid gap-3">
+                {restaurantOrdersForReview.map((order) => (
+                  <article key={order.id} className="rounded-xl border border-amber-100 bg-white p-4">
+                    {reviewingRestaurantOrderId === order.id ? (
+                      <ReviewForm
+                        orderId={order.id}
+                        target="RESTAURANT"
+                        targetName={menu.restaurant.name}
+                        onDone={() => {
+                          setReviewingRestaurantOrderId(null);
+                          setOrders((current) => (current || []).map((item) => item.id === order.id ? markOrderTargetReviewed(item, 'RESTAURANT') : item));
+                        }}
+                        onCancel={() => setReviewingRestaurantOrderId(null)}
+                      />
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-bold">Order {order.id.slice(0, 8).toUpperCase()}</p><p className="mt-1 text-xs text-slate-500">Delivered {formatDate(order.updatedAt || order.createdAt)}</p></div><button type="button" className="rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-amber-600" onClick={() => setReviewingRestaurantOrderId(order.id)}>Leave a review</button></div>
+                    )}
+                  </article>
+                ))}
+              </div>
+            </section>
+          )}
+          {menuLoading ? <p className="py-10 text-center text-slate-500">Loading menu…</p> : (
+            <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
+              <div className="space-y-7">
+                {menu.categories.length === 0 ? <EmptyState>This restaurant has not published menu items yet.</EmptyState> : menu.categories.map((category) => (
+                  <section key={category.id}>
+                    <div className="mb-3"><h3 className="text-xl font-black">{category.name}</h3>{category.description && <p className="text-sm text-slate-500">{category.description}</p>}</div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      {category.items.map((item) => (
+                        <button key={item.id} type="button" className="flex gap-3 rounded-2xl border border-sage p-3 text-left transition hover:border-brand hover:shadow-sm" onClick={() => setCustomizing(item)}>
+                          <div className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1)}</div>
+                          <div className="min-w-0 flex-1"><p className="font-bold">{item.name}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{item.description || 'Made fresh to order.'}</p><div className="mt-2 flex items-center gap-2"><span className="font-black text-brand">{formatMoney(item.currentPriceCents)}</span>{item.currentPriceCents < item.basePriceCents && <span className="text-xs text-slate-400 line-through">{formatMoney(item.basePriceCents)}</span>}</div><p className="mt-1 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min</p></div>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                ))}
+              </div>
+              <CustomerCart cart={cart} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartTotal} couponCode={couponCode} loyaltyRewards={loyaltyRewards} placing={placing} paymentMethod={paymentMethod} stripeEnabled={stripeEnabled} onAddressChange={setSelectedAddressId} onCouponChange={setCouponCode} onPaymentMethodChange={setPaymentMethod} onUpdate={(key, quantity) => setCart((current) => quantity === 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity } : line))} onCheckout={() => void checkout()} />
+            </div>
+          )}
+        </div>
+      )}
+      {customizing && <MenuItemCustomizer item={customizing} onClose={() => setCustomizing(null)} onAdd={addLine} />}
+    </PanelShell>
+  );
 }
 
 function CustomerCart({
@@ -1067,8 +1221,11 @@ function CustomerCart({
   couponCode,
   loyaltyRewards,
   placing,
+  paymentMethod,
+  stripeEnabled,
   onAddressChange,
   onCouponChange,
+  onPaymentMethodChange,
   onUpdate,
   onCheckout,
 }: {
@@ -1080,14 +1237,17 @@ function CustomerCart({
   couponCode: string;
   loyaltyRewards: LoyaltyReward[];
   placing: boolean;
+  paymentMethod: OrderPaymentMethod;
+  stripeEnabled: boolean;
   onAddressChange: (id: string) => void;
   onCouponChange: (code: string) => void;
+  onPaymentMethodChange: (method: OrderPaymentMethod) => void;
   onUpdate: (key: string, quantity: number) => void;
   onCheckout: () => void;
 }) {
   const canOrder = restaurant.status === 'OPEN' || restaurant.status === 'BUSY';
   const meetsMinimum = totalCents >= (restaurant.minimumOrderCents || 0);
-  const canCheckout = canOrder && meetsMinimum && Boolean(selectedAddressId) && !placing;
+  const canCheckout = canOrder && meetsMinimum && Boolean(selectedAddressId) && (paymentMethod === 'CASH' || stripeEnabled) && !placing;
   const selectedLoyaltyReward = loyaltyRewards.find((reward) => reward.code.toUpperCase() === couponCode.trim().toUpperCase());
   const estimatedDiscountCents = selectedLoyaltyReward ? Math.min(totalCents, selectedLoyaltyReward.valueCents) : 0;
 
@@ -1161,7 +1321,21 @@ function CustomerCart({
           ) : (
             <p className="text-xs text-slate-300">Loading your saved delivery addresses…</p>
           )}
-          <button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canCheckout} onClick={onCheckout}>{placing ? 'Placing order…' : !canOrder ? 'Restaurant is closed' : !selectedAddressId ? 'Choose a delivery address' : 'Place order'}</button>
+          <label className="block text-sm font-bold text-white" htmlFor="checkout-payment-method">
+            Payment method
+            <select id="checkout-payment-method" className="field mt-2 !mb-0 bg-white text-ink" value={paymentMethod} onChange={(event) => onPaymentMethodChange(event.target.value as OrderPaymentMethod)}>
+              <option value="CASH">Cash on delivery</option>
+              <option value="STRIPE" disabled={!stripeEnabled}>Pay with Stripe</option>
+            </select>
+          </label>
+          {paymentMethod === 'CASH' ? (
+            <p className="rounded-lg bg-white/10 p-3 text-xs text-slate-200">Pay the rider in cash when your order arrives.</p>
+          ) : stripeEnabled ? (
+            <p className="rounded-lg bg-white/10 p-3 text-xs text-slate-200">You’ll continue to Stripe’s secure checkout page to pay by card. Card details never touch Mahbub.</p>
+          ) : (
+            <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Stripe checkout is not configured on the server yet.</p>
+          )}
+          <button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canCheckout} onClick={onCheckout}>{placing ? (paymentMethod === 'STRIPE' ? 'Redirecting to Stripe…' : 'Placing order…') : !canOrder ? 'Restaurant is closed' : !selectedAddressId ? 'Choose a delivery address' : paymentMethod === 'STRIPE' ? 'Pay securely with Stripe' : 'Place order'}</button>
         </div>
       )}
     </aside>
@@ -1199,10 +1373,36 @@ const statusStyles: Record<string, string> = {
   CANCELLED: 'bg-red-100 text-red-800',
 };
 
+function canReviewOrderTarget(order: Order, target: ReviewTarget) {
+  if (target === 'RESTAURANT') {
+    return order.canReviewRestaurant ?? !(order.restaurantReviewed ?? order.reviewed);
+  }
+  return order.canReviewRider ?? Boolean((order.riderUserId || order.riderName) && !order.riderReviewed);
+}
+
+function reviewTargetsForOrder(order: Order) {
+  return (['RESTAURANT', 'RIDER'] as const).filter((target) => canReviewOrderTarget(order, target));
+}
+
+function reviewTargetName(order: Order, target: ReviewTarget) {
+  return target === 'RIDER' ? order.riderName || 'your rider' : order.restaurantName || 'this restaurant';
+}
+
+function markOrderTargetReviewed(order: Order, target: ReviewTarget): Order {
+  return {
+    ...order,
+    reviewed: target === 'RESTAURANT' ? true : order.reviewed,
+    restaurantReviewed: target === 'RESTAURANT' ? true : order.restaurantReviewed,
+    riderReviewed: target === 'RIDER' ? true : order.riderReviewed,
+    canReviewRestaurant: target === 'RESTAURANT' ? false : order.canReviewRestaurant,
+    canReviewRider: target === 'RIDER' ? false : order.canReviewRider,
+  };
+}
+
 export function OrdersPanel() {
   const [orders, setOrders] = useState<Order[] | null>(null);
   const [error, setError] = useState('');
-  const [reviewing, setReviewing] = useState<string | null>(null);
+  const [reviewing, setReviewing] = useState<{ orderId: string; target: ReviewTarget } | null>(null);
 
   useEffect(() => {
     api<{ orders: Order[] }>('/orders')
@@ -1219,348 +1419,132 @@ export function OrdersPanel() {
         <EmptyState>No orders yet. Browse restaurants to order from a live menu.</EmptyState>
       ) : (
         <div className="grid gap-4">
-          {orders.map((order) => (
-            <div key={order.id} className="rounded-2xl border border-sage p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p className="font-bold">{order.restaurantName || 'Restaurant'}</p>
-                  <p className="text-sm text-slate-500">{formatDate(order.createdAt)}</p>
-                </div>
-                <div className="flex items-center gap-3">
-                  <span
-                    className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wider ${
-                      statusStyles[order.status] || 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    {order.status.replace('_', ' ')}
-                  </span>
-                  <span className="font-black">{formatMoney(order.totalCents)}</span>
-                </div>
-              </div>
-              {order.status === 'DELIVERED' && !order.reviewed && (
-                <div className="mt-4">
-                  {reviewing === order.id ? (
-                    <ReviewForm
-                      orderId={order.id}
-                      onDone={() => {
-                        setReviewing(null);
-                        setOrders((current) =>
-                          (current || []).map((item) =>
-                            item.id === order.id ? { ...item, reviewed: true } : item,
-                          ),
-                        );
-                      }}
-                      onCancel={() => setReviewing(null)}
-                    />
-                  ) : (
-                    <button
-                      type="button"
-                      className="text-sm font-bold text-brand hover:underline"
-                      onClick={() => setReviewing(order.id)}
+          {orders.map((order) => {
+            const reviewTargets = order.status === 'DELIVERED' ? reviewTargetsForOrder(order) : [];
+            const activeTarget = reviewing?.orderId === order.id ? reviewing.target : null;
+            const hasReview = Boolean(order.restaurantReviewed ?? order.reviewed) || Boolean(order.riderReviewed);
+            return (
+              <div key={order.id} className="rounded-2xl border border-sage p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="font-bold">{order.restaurantName || 'Restaurant'}</p>
+                    <p className="text-sm text-slate-500">{formatDate(order.createdAt)}</p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wider ${
+                        statusStyles[order.status] || 'bg-slate-100 text-slate-700'
+                      }`}
                     >
-                      Leave a review
-                    </button>
-                  )}
+                      {order.status.replace('_', ' ')}
+                    </span>
+                    <span className="font-black">{formatMoney(order.totalCents)}</span>
+                  </div>
                 </div>
-              )}
-              {order.reviewed && <p className="mt-3 text-sm font-semibold text-emerald-700">Reviewed ✓</p>}
-            </div>
-          ))}
+                <p className="mt-3 text-sm font-semibold text-slate-600">
+                  Payment: {order.paymentMethod === 'STRIPE' ? 'Stripe' : 'Cash on delivery'}
+                  {order.paymentStatus === 'UNPAID' ? ' · awaiting payment' : order.paymentStatus === 'PAID' ? ' · paid' : ''}
+                </p>
+                {order.status === 'DELIVERED' && (
+                  <div className="mt-4">
+                    {activeTarget ? (
+                      <ReviewForm
+                        orderId={order.id}
+                        target={activeTarget}
+                        targetName={reviewTargetName(order, activeTarget)}
+                        onDone={() => {
+                          setReviewing(null);
+                          setOrders((current) => (current || []).map((item) => item.id === order.id ? markOrderTargetReviewed(item, activeTarget) : item));
+                        }}
+                        onCancel={() => setReviewing(null)}
+                      />
+                    ) : reviewTargets.length > 0 ? (
+                      <div className="rounded-xl bg-emerald-50 p-4">
+                        <p className="font-bold text-emerald-950">How was your order?</p>
+                        <p className="mt-1 text-sm text-emerald-800">Leave separate feedback for the restaurant and your rider.</p>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {reviewTargets.map((target) => (
+                            <button
+                              key={target}
+                              type="button"
+                              className="rounded-lg bg-white px-3 py-2 text-sm font-bold text-brand shadow-sm ring-1 ring-emerald-200 transition hover:bg-emerald-100"
+                              onClick={() => setReviewing({ orderId: order.id, target })}
+                            >
+                              Rate {reviewTargetLabel(target)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : hasReview ? (
+                      <p className="text-sm font-semibold text-emerald-700">Thanks for your feedback ✓</p>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </PanelShell>
   );
 }
 
-function ReviewForm({ orderId, onDone, onCancel }: { orderId: string; onDone: () => void; onCancel: () => void }) {
-  const [rating, setRating] = useState(5);
-  const [comment, setComment] = useState('');
-  const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError('');
-    setSaving(true);
-    try {
-      await api('/reviews', {
-        method: 'POST',
-        body: JSON.stringify({ orderId, rating, comment: comment || undefined }),
-      });
-      onDone();
-    } catch (requestError) {
-      setError(errorMessage(requestError));
-      setSaving(false);
-    }
-  }
-
-  return (
-    <form onSubmit={submit} className="rounded-xl bg-cream p-4">
-      <InlineError message={error} />
-      <div className="mb-3 flex items-center gap-1">
-        {[1, 2, 3, 4, 5].map((value) => (
-          <button
-            key={value}
-            type="button"
-            aria-label={`${value} star${value > 1 ? 's' : ''}`}
-            className={`text-2xl transition ${value <= rating ? 'text-amber-500' : 'text-slate-300 hover:text-amber-300'}`}
-            onClick={() => setRating(value)}
-          >
-            ★
-          </button>
-        ))}
-      </div>
-      <textarea
-        className="field"
-        rows={2}
-        maxLength={1000}
-        placeholder="How was the food? (optional)"
-        value={comment}
-        onChange={(event) => setComment(event.target.value)}
-      />
-      <div className="flex gap-3">
-        <button
-          className="rounded-xl bg-brand px-5 py-2 font-bold text-white transition hover:bg-emerald-800 disabled:opacity-60"
-          disabled={saving}
-        >
-          {saving ? 'Submitting…' : 'Submit review'}
-        </button>
-        <button
-          type="button"
-          className="rounded-xl border border-sage px-5 py-2 font-bold transition hover:bg-sage"
-          onClick={onCancel}
-        >
-          Cancel
-        </button>
-      </div>
-    </form>
-  );
-}
-
-/* ------------------------------- Payment methods ------------------------------- */
-
-const emptyPaymentForm = {
-  provider: 'stripe',
-  providerPaymentMethodId: '',
-  brand: 'Visa',
-  last4: '',
-  expMonth: '',
-  expYear: '',
-  isDefault: false,
-};
+/* ----------------------------------- Payments ---------------------------------- */
 
 export function PaymentsPanel() {
-  const [methods, setMethods] = useState<PaymentMethod[] | null>(null);
-  const [showForm, setShowForm] = useState(false);
-  const [form, setForm] = useState(emptyPaymentForm);
+  const [orders, setOrders] = useState<Order[] | null>(null);
   const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    api<{ paymentMethods: PaymentMethod[] }>('/payment-methods')
-      .then((response) => setMethods(response.paymentMethods))
+    api<{ orders: Order[] }>('/orders')
+      .then((response) => setOrders(response.orders))
       .catch((requestError) => setError(errorMessage(requestError)));
   }, []);
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError('');
-    setSaving(true);
-    try {
-      const { paymentMethod } = await api<{ paymentMethod: PaymentMethod }>('/payment-methods', {
-        method: 'POST',
-        body: JSON.stringify({
-          provider: form.provider,
-          providerPaymentMethodId: form.providerPaymentMethodId,
-          brand: form.brand || undefined,
-          last4: form.last4 || undefined,
-          expMonth: form.expMonth ? Number(form.expMonth) : undefined,
-          expYear: form.expYear ? Number(form.expYear) : undefined,
-          isDefault: form.isDefault,
-        }),
-      });
-      setMethods((current) => {
-        const rest = (current || []).map((item) =>
-          paymentMethod.isDefault ? { ...item, isDefault: false } : item,
-        );
-        return [paymentMethod, ...rest].sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
-      });
-      setForm(emptyPaymentForm);
-      setShowForm(false);
-    } catch (requestError) {
-      setError(errorMessage(requestError));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function remove(id: string) {
-    setError('');
-    try {
-      await api(`/payment-methods/${id}`, { method: 'DELETE' });
-      setMethods((current) => (current || []).filter((item) => item.id !== id));
-    } catch (requestError) {
-      setError(errorMessage(requestError));
-    }
-  }
-
-  async function makeDefault(id: string) {
-    setError('');
-    try {
-      await api(`/payment-methods/${id}/default`, { method: 'PATCH' });
-      setMethods((current) =>
-        (current || [])
-          .map((item) => ({ ...item, isDefault: item.id === id }))
-          .sort((a, b) => Number(b.isDefault) - Number(a.isDefault)),
-      );
-    } catch (requestError) {
-      setError(errorMessage(requestError));
-    }
-  }
+  const paidOrders = (orders || []).filter((order) => order.paymentMethod === 'STRIPE' && order.paymentStatus === 'PAID');
+  const paidTotalCents = paidOrders.reduce((sum, order) => sum + order.totalCents, 0);
 
   return (
-    <PanelShell
-      title="Payment methods"
-      subtitle="Only tokenized card references are stored — never full card numbers."
-    >
+    <PanelShell title="Payments" subtitle="Cards are entered securely on Stripe Checkout, never on Mahbub.">
       <InlineError message={error} />
-      {!methods ? (
-        <p className="text-slate-500">Loading…</p>
-      ) : (
-        <>
-          {methods.length === 0 && !showForm && (
-            <EmptyState>No saved payment methods. Add a card reference below.</EmptyState>
-          )}
-          <div className="grid gap-4 md:grid-cols-2">
-            {methods.map((method) => (
-              <div key={method.id} className="rounded-2xl border border-sage p-5">
-                <div className="flex items-center justify-between">
-                  <p className="font-bold">
-                    {method.brand || method.provider} {method.last4 ? `•••• ${method.last4}` : ''}
-                  </p>
-                  {method.isDefault && (
-                    <span className="rounded-full bg-sage px-3 py-1 text-xs font-bold uppercase tracking-wider text-brand">
-                      Default
-                    </span>
-                  )}
-                </div>
-                <p className="mt-1 text-sm text-slate-500">
-                  {method.provider}
-                  {method.expMonth && method.expYear
-                    ? ` · expires ${String(method.expMonth).padStart(2, '0')}/${method.expYear}`
-                    : ''}
-                </p>
-                <div className="mt-4 flex gap-4">
-                  {!method.isDefault && (
-                    <button
-                      type="button"
-                      className="text-sm font-bold text-brand hover:underline"
-                      onClick={() => makeDefault(method.id)}
-                    >
-                      Set as default
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="text-sm font-bold text-red-600 hover:underline"
-                    onClick={() => remove(method.id)}
-                  >
-                    Remove
-                  </button>
-                </div>
-              </div>
-            ))}
+      <section className="rounded-2xl bg-ink p-5 text-white sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">Stripe Checkout</p>
+            <h3 className="mt-1 text-xl font-black">Pay on Stripe’s secure page</h3>
           </div>
-          {showForm ? (
-            <form onSubmit={submit} className="mt-6 rounded-2xl bg-cream p-5">
-              <p className="mb-4 font-bold">New payment method</p>
-              <div className="grid gap-x-4 md:grid-cols-2">
-                <select
-                  className="field"
-                  value={form.provider}
-                  onChange={(event) => setForm({ ...form, provider: event.target.value })}
-                >
-                  <option value="stripe">Stripe</option>
-                  <option value="adyen">Adyen</option>
-                </select>
-                <input
-                  className="field"
-                  placeholder="Provider token (e.g. pm_123…)"
-                  required
-                  minLength={8}
-                  value={form.providerPaymentMethodId}
-                  onChange={(event) => setForm({ ...form, providerPaymentMethodId: event.target.value })}
-                />
-                <select
-                  className="field"
-                  value={form.brand}
-                  onChange={(event) => setForm({ ...form, brand: event.target.value })}
-                >
-                  <option>Visa</option>
-                  <option>Mastercard</option>
-                  <option>Amex</option>
-                </select>
-                <input
-                  className="field"
-                  placeholder="Last 4 digits"
-                  pattern="\d{4}"
-                  maxLength={4}
-                  value={form.last4}
-                  onChange={(event) => setForm({ ...form, last4: event.target.value })}
-                />
-                <input
-                  className="field"
-                  type="number"
-                  placeholder="Expiry month (1–12)"
-                  min={1}
-                  max={12}
-                  value={form.expMonth}
-                  onChange={(event) => setForm({ ...form, expMonth: event.target.value })}
-                />
-                <input
-                  className="field"
-                  type="number"
-                  placeholder="Expiry year"
-                  min={2024}
-                  max={2100}
-                  value={form.expYear}
-                  onChange={(event) => setForm({ ...form, expYear: event.target.value })}
-                />
+          <span className="rounded-full bg-white/10 px-3 py-1 text-xs font-bold text-emerald-100">Hosted payment</span>
+        </div>
+        <p className="mt-4 max-w-2xl text-sm leading-6 text-slate-200">Choose “Pay with Stripe” while placing an order and we’ll take you to Stripe to enter your card details. <span className="font-black tracking-tight text-white">Mahbub</span>{' '}<span className="font-semibold text-slate-100">Food Delivery</span> does not ask for, receive, or store card numbers, CVV codes, expiry dates, or payment tokens.</p>
+      </section>
+
+      <div className="mt-7 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h3 className="text-xl font-black">Paid Stripe orders</h3>
+          <p className="mt-1 text-sm text-slate-500">Completed online payments for your account.</p>
+        </div>
+        {orders && paidOrders.length > 0 && <p className="text-sm font-bold text-brand">{paidOrders.length} paid · {formatMoney(paidTotalCents)}</p>}
+      </div>
+
+      {!orders ? (
+        <p className="mt-5 text-slate-500">Loading payments…</p>
+      ) : paidOrders.length === 0 ? (
+        <EmptyState>No paid Stripe orders yet. Select “Pay with Stripe” when you check out to pay securely on Stripe.</EmptyState>
+      ) : (
+        <div className="mt-5 grid gap-3">
+          {paidOrders.map((order) => (
+            <article key={order.id} className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-sage p-5">
+              <div>
+                <p className="font-black">{order.restaurantName || 'Restaurant'}</p>
+                <p className="mt-1 text-sm text-slate-500">Order {order.id.slice(0, 8).toUpperCase()} · Paid {formatDate(order.paidAt || order.createdAt)}</p>
               </div>
-              <label className="mb-4 flex items-center gap-2 text-sm text-slate-600">
-                <input
-                  type="checkbox"
-                  checked={form.isDefault}
-                  onChange={(event) => setForm({ ...form, isDefault: event.target.checked })}
-                />
-                Use as my default payment method
-              </label>
-              <div className="flex gap-3">
-                <button
-                  className="rounded-xl bg-brand px-5 py-2.5 font-bold text-white transition hover:bg-emerald-800 disabled:opacity-60"
-                  disabled={saving}
-                >
-                  {saving ? 'Saving…' : 'Save payment method'}
-                </button>
-                <button
-                  type="button"
-                  className="rounded-xl border border-sage px-5 py-2.5 font-bold transition hover:bg-sage"
-                  onClick={() => setShowForm(false)}
-                >
-                  Cancel
-                </button>
+              <div className="flex items-center gap-3">
+                <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold uppercase tracking-wider text-emerald-800">Paid</span>
+                <span className="font-black text-brand">{formatMoney(order.totalCents)}</span>
               </div>
-            </form>
-          ) : (
-            <button
-              type="button"
-              className="mt-6 rounded-xl bg-brand px-5 py-2.5 font-bold text-white transition hover:bg-emerald-800"
-              onClick={() => setShowForm(true)}
-            >
-              Add payment method
-            </button>
-          )}
-        </>
+            </article>
+          ))}
+        </div>
       )}
     </PanelShell>
   );
@@ -1579,7 +1563,7 @@ export function ReviewsPanel() {
   }, []);
 
   return (
-    <PanelShell title="Reviews & ratings" subtitle="Reviews you have left on delivered orders.">
+    <PanelShell title="Reviews & ratings" subtitle="Restaurant and rider feedback you have left on delivered orders.">
       <InlineError message={error} />
       {!reviews ? (
         <p className="text-slate-500">Loading…</p>
@@ -1590,7 +1574,10 @@ export function ReviewsPanel() {
           {reviews.map((review) => (
             <div key={review.id} className="rounded-2xl border border-sage p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="font-bold">{review.restaurantName || 'Restaurant'}</p>
+                <div>
+                  <p className="font-bold">{review.targetName || review.restaurantName || (review.target === 'RIDER' ? 'Rider' : 'Restaurant')}</p>
+                  <p className="mt-1 text-xs font-bold uppercase tracking-wider text-slate-400">{review.target === 'RIDER' ? 'Rider review' : 'Restaurant review'}</p>
+                </div>
                 <Stars rating={review.rating} />
               </div>
               {review.comment && <p className="mt-2 text-slate-600">{review.comment}</p>}

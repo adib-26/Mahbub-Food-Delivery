@@ -21,8 +21,9 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Server-authoritative checkout: clients submit menu item IDs, a delivery address, and an optional coupon; prices, item discounts, coupon discounts, selection rules, and minimum orders are recalculated on the API
 - Order history with line items, coupon savings, delivery address, rider name, and a status timeline
 - Notification center with unread tracking, order lifecycle alerts, channel preferences, email delivery, push permission, and live polling
-- Payment-method references only — provider token, brand, and last four digits; never raw card data
-- Reviews restricted to delivered orders
+- Card payments use Stripe Checkout; Mahbub never collects or stores card details or payment tokens
+- Checkout supports cash on delivery or Stripe Checkout. Card details are entered on Stripe’s hosted page; unpaid Stripe orders stay hidden from the kitchen until payment succeeds
+- Delivered orders support separate, one-time reviews for the restaurant and the rider, available from order history, restaurant menus, and delivery notifications; restaurant pages show anonymized customer feedback and rating summaries
 - Loyalty balance and ledger (1 point per RM 1 on delivered orders), with a personal one-use RM2 coupon unlocked for every 60-point milestone
 - Responsive React + Tailwind account shell
 
@@ -41,6 +42,8 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 ### Rider
 
 - Dedicated rider registration and a protected rider workspace
+- Standalone rider-authority verification queue at `/authority/riders` for administrator review
+- Removing a verification document or cancelling a submission resets the rider to `DRAFT`, forces them offline, and requires a new approval
 - Available-order list for meals marked ready by the restaurant
 - Pickup assigns the rider to the order and moves it to `PICKED_UP` (one active delivery at a time)
 - Confirm delivery to mark the order `DELIVERED` and credit customer loyalty points
@@ -60,6 +63,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 │   │       ├── auth.ts     # JWT issuing/verification, password hashing
 │   │       ├── db/         # Pool, migrations, schema + seed data
 │   │       ├── mailer.ts   # Nodemailer / Mailpit integration
+│   │       ├── stripe.ts   # Stripe Checkout sessions and webhook signatures
 │   │       ├── whatsapp.ts # Vonage WhatsApp sandbox sender
 │   │       ├── routes.ts   # REST endpoints
 │   │       └── server.ts   # App entrypoint
@@ -165,6 +169,11 @@ VONAGE_API_SECRET=your-vonage-api-secret
 VONAGE_WHATSAPP_FROM=14157386102
 VONAGE_MESSAGES_API_URL=https://messages-sandbox.nexmo.com/v1/messages
 VONAGE_DEFAULT_COUNTRY_CODE=60
+STRIPE_SECRET_KEY=sk_test_your_secret_key
+STRIPE_PUBLISHABLE_KEY=pk_test_your_publishable_key
+STRIPE_WEBHOOK_SECRET=whsec_your_webhook_secret
+STRIPE_CHECKOUT_EXPIRES_MINUTES=30
+STRIPE_CURRENCY=myr
 VITE_GOOGLE_MAPS_API_KEY=your-browser-restricted-google-maps-key
 VITE_GOOGLE_MAPS_MAP_ID=344249d71a3e2b5d34632aae
 GOOGLE_GEOCODING_API_KEY=your-server-geocoding-key
@@ -178,7 +187,8 @@ Notes:
 - Pending orders that have not been accepted within `PENDING_ORDER_EXPIRY_HOURS` (2 by default) are automatically cancelled. The API checks at startup, every 15 minutes, and whenever customer or restaurant order lists are loaded.
 - The customer **Account → Addresses** panel draws the map with `VITE_GOOGLE_MAPS_API_KEY` (Maps JavaScript API, Map ID `344249d71a3e2b5d34632aae`). Place search and reverse lookup go through the API using `GOOGLE_GEOCODING_API_KEY` so the Geocoding key stays off the browser. Restrict the map key to HTTP referrers and the geocoding key to the Geocoding API.
 - To enable WhatsApp alerts, set `VONAGE_API_KEY` and `VONAGE_API_SECRET` in `.env`. Messages go through the [Vonage Messages API sandbox](https://dashboard.nexmo.com/messages/sandbox) (`VONAGE_MESSAGES_API_URL` and `VONAGE_WHATSAPP_FROM=14157386102` by default). Allow-list your personal WhatsApp number on that sandbox page, then save the same number in **Account → Notifications** and turn on WhatsApp. Malaysian numbers without a country code use `VONAGE_DEFAULT_COUNTRY_CODE=60`. Sandbox text messages only work inside the 24-hour customer-care window after you message the sandbox number. Mailpit is still only for email.
-- Vonage credentials stay in the local `.env` file, which is gitignored and is never committed. `.env.example` only has empty placeholders.
+- To enable Stripe Checkout, set `STRIPE_SECRET_KEY` and `STRIPE_PUBLISHABLE_KEY` in local `.env` only. The secret key never goes to the browser. Choosing **Pay with Stripe** creates an unpaid order, then redirects to Stripe’s hosted page. After payment, the success URL calls `POST /api/orders/stripe/sync`, and `POST /api/webhooks/stripe` is the source of truth when a webhook secret is configured (`stripe listen --forward-to localhost:4000/api/webhooks/stripe`). Unpaid Stripe orders are hidden from the kitchen. Use `STRIPE_CURRENCY=myr` unless your Stripe account needs another test currency.
+- Stripe and Vonage credentials stay in the local `.env` file, which is gitignored and is never committed. `.env.example` only has empty placeholders.
 
 ## Database schema
 
@@ -187,7 +197,7 @@ Defined in `apps/api/src/db/schema.sql`:
 | Area | Tables |
 |------|--------|
 | Auth / users | `users`, `auth_tokens` |
-| Customer | `addresses`, `favorites`, `payment_methods`, `reviews`, `loyalty_ledger`, `loyalty_reward_coupons` |
+| Customer | `addresses`, `favorites`, `reviews`, `loyalty_ledger`, `loyalty_reward_coupons` |
 | Restaurant | `restaurants` |
 | Menu | `menu_categories`, `menu_items`, `menu_item_variations`, `menu_item_variation_options`, `menu_item_add_on_groups`, `menu_item_add_ons`, `menu_item_discounts` |
 | Promotions | `coupons` |
@@ -229,11 +239,11 @@ DELETE /api/favorites/:restaurantId
 GET    /api/orders
 GET    /api/orders/:id
 POST   /api/orders
+POST   /api/orders/stripe/sync
+POST   /api/orders/:id/cancel-unpaid
+GET    /api/billing/config
+POST   /api/webhooks/stripe
 GET    /api/coupons?restaurantId=
-GET    /api/payment-methods
-POST   /api/payment-methods
-DELETE /api/payment-methods/:id
-PATCH  /api/payment-methods/:id/default
 GET    /api/reviews
 POST   /api/reviews
 GET    /api/loyalty
@@ -247,7 +257,7 @@ POST   /api/webhooks/vonage/inbound
 POST   /api/webhooks/vonage/status
 ```
 
-Order placement, restaurant acceptance, rider pickup, and delivery create notification events for the customer. Email deliveries are sent through Mailpit/SMTP. WhatsApp deliveries use the Vonage Messages API sandbox; provider message IDs are stored in the delivery history. The notification center polls for new events every 30 seconds and exposes delivery-channel preferences for email, WhatsApp, push, and real-time updates.
+Order placement, restaurant acceptance, rider pickup, and delivery create notification events for the customer. A delivered-order notification offers separate restaurant and rider review actions, and each review is limited to the customer’s own delivered order. Email deliveries are sent through Mailpit/SMTP. WhatsApp deliveries use the Vonage Messages API sandbox; provider message IDs are stored in the delivery history. The notification center polls for new events every 30 seconds and exposes delivery-channel preferences for email, WhatsApp, push, and real-time updates.
 
 ### Customer menu and checkout (bearer access token)
 
@@ -258,7 +268,7 @@ GET  /api/coupons?restaurantId=
 POST /api/orders
 ```
 
-`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, and an optional `couponCode`. It does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide, restaurant-specific, or a customer-owned RM2 loyalty reward. Each loyalty reward is unlocked at a 60-point milestone, works at any restaurant, and is redeemed only once.
+`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, an optional `couponCode`, and `paymentMethod` (`CASH` or `STRIPE`). Stripe orders create a Checkout Session and return `checkoutUrl`; the kitchen only sees the order after Stripe reports payment. Cash orders need no saved card. The API does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide, restaurant-specific, or a customer-owned RM2 loyalty reward. Each loyalty reward is unlocked at a 60-point milestone, works at any restaurant, and is redeemed only once.
 
 ### Restaurant owner (bearer access token, `RESTAURANT` role)
 
@@ -284,13 +294,63 @@ DELETE /api/owner/menu/items/:id
 ### Rider (bearer access token, `RIDER` role)
 
 ```
-GET  /api/rider/orders/available
-GET  /api/rider/orders/active
-POST /api/rider/orders/:id/pickup
-POST /api/rider/orders/:id/deliver
+GET   /api/rider/dashboard
+GET   /api/rider/profile
+PUT   /api/rider/profile
+GET   /api/rider/vehicles
+POST  /api/rider/vehicles
+PUT   /api/rider/vehicles/:id
+GET   /api/rider/verification
+POST  /api/rider/verification/submit
+DELETE /api/rider/verification/documents/:documentId
+POST  /api/rider/verification/cancel
+PATCH /api/rider/availability
+POST  /api/rider/location
+GET   /api/rider/orders/available
+GET   /api/rider/orders/active
+GET   /api/rider/orders/:id/route
+POST  /api/rider/orders/:id/pickup
+POST  /api/rider/orders/:id/deliver
+GET   /api/rider/earnings?period=TODAY|WEEK|MONTH
+GET   /api/rider/trips
 ```
 
-Pickup is limited to `READY` orders with no rider yet. Delivery credits loyalty (1 point per RM 1) once, using a unique ledger index per delivered order. Every newly reached 60-point milestone creates a personal RM2 reward coupon without deducting points.
+Rider registrations begin in `DRAFT`. A rider adds an active vehicle, submits document images, and waits for an operations administrator to approve the profile before they can switch online or claim a delivery. Location updates maintain a current location snapshot and an auditable location history. Pickup changes availability to `ON_DELIVERY`; completing a delivery requires a proof image and creates a unique delivery proof plus immutable pending earnings record in the same transaction.
+
+Route handoff uses a Google Maps Directions URL built from the rider’s latest location and the assigned delivery address, so live traffic and turn-by-turn navigation remain in the navigation provider rather than being simulated in Mahbub. The authority workspace sets the durable earnings policy for future deliveries: a base fee plus a percentage of the order total. `RIDER_EARNING_BASE_CENTS` (default RM3) and `RIDER_EARNING_PERCENT` (default 10%) are used only as the first-run defaults.
+
+### Rider operations administrator (additional authority capability)
+
+Authority administrators retain their normal customer account and can sign in as a customer or through the standalone authority workspace. The authority sign-in requests the `ADMIN` access mode, while the API exposes the user's regular account role as `CUSTOMER` plus `isAuthorityAdmin: true`.
+
+```
+GET   /api/admin/riders
+PATCH /api/admin/riders/:userId/verification
+PATCH /api/admin/riders/:userId/documents/:documentId
+DELETE /api/admin/riders/:userId/documents/:documentId
+POST  /api/admin/riders/:userId/verification/cancel
+GET   /api/admin/rider-payout-policy
+PUT   /api/admin/rider-payout-policy
+GET   /api/admin/rider-payouts
+PATCH /api/admin/rider-payouts/:id
+GET   /api/admin/support-tickets
+GET   /api/admin/support-tickets/:id
+PATCH /api/admin/support-tickets/:id
+POST  /api/admin/support-tickets/:id/messages
+```
+
+The standalone administrator page at `/authority/riders` reviews submitted document images, active vehicle information, and verification status. It can approve, reject, suspend, remove evidence, or cancel a submission. Removing evidence or cancelling a submission resets the rider to `DRAFT`; non-approved riders are forced offline and cannot claim deliveries. The same page configures future-delivery earnings, maintains the payout ledger through `PENDING → APPROVED → PAID` (or `VOID`), and provides a customer-support queue with case priority, customer-visible replies, and internal notes. Marking a record paid stores an internal settlement reference; it does not initiate a bank transfer.
+
+### Customer support
+
+```
+GET  /api/support-tickets
+POST /api/support-tickets
+GET  /api/support-tickets/:id
+POST /api/support-tickets/:id/messages
+```
+
+Customers can open a secure support request from **Account → Support**, optionally tied to one of their orders. Authority staff triage requests in the authority workspace, set the priority and status, respond to customers, and keep operational notes private. A customer reply reopens a resolved case so it cannot be silently lost during a rush.
 
 ## Available scripts
 
@@ -313,7 +373,9 @@ Before deploying:
 - Use a managed PostgreSQL instance rather than the bundled container
 - Configure a real SMTP provider in place of Mailpit
 - Place the web and API behind HTTPS
-- Connect payment methods through Stripe/Adyen tokenization rather than accepting card numbers in this service
+- Configure Stripe Checkout (`STRIPE_SECRET_KEY`, webhook endpoint, and HTTPS success/cancel URLs). Do not collect raw card numbers in this service.
+- Configure `APP_URL` with every trusted web origin, set `TRUST_PROXY=true` only behind a trusted proxy, and use a shared API-gateway or Redis rate limit before running multiple API replicas.
+- Monitor `/health` for liveness and `/ready` for database readiness. The API emits JSON request logs and shuts down gracefully on `SIGTERM`/`SIGINT`.
 - Replace data-URL image storage with object storage (for example S3)
 
 ## License
