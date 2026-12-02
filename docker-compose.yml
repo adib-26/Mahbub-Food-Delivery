@@ -16,19 +16,25 @@ services:
     image: axllent/mailpit:v1.20
     ports: ["1025:1025", "8025:8025"]
   api:
-    build: ./apps/api
+    build:
+      # The repository root is the build context so images install from package-lock.json.
+      context: .
+      dockerfile: apps/api/Dockerfile
     env_file: .env
     environment:
       # Inside the compose network the services are reachable by name, not localhost.
       SMTP_HOST: mailpit
       DATABASE_URL: postgresql://food_delivery:food_delivery@db:5432/food_delivery
+    # Uploaded images survive container rebuilds (STORAGE_DRIVER=local, the default).
+    volumes: ["api_uploads:/app/apps/api/uploads"]
     ports: ["4000:4000"]
     depends_on:
       db: { condition: service_healthy }
       mailpit: { condition: service_started }
   web:
-    build: 
-      context: ./apps/web
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
       args:
         VITE_API_URL: http://localhost:4000/api
         VITE_GOOGLE_MAPS_API_KEY: ${VITE_GOOGLE_MAPS_API_KEY}
@@ -37,3 +43,4 @@ services:
     depends_on: [api]
 volumes:
   postgres_data:
+  api_uploads:

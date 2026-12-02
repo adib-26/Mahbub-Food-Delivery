@@ -328,7 +328,7 @@ export function formatAdminAnalyticsCsv(data: AdminAnalytics): string {
   return sections.join('\r\n\r\n');
 }
 
-const ELIGIBLE_ORDER_SQL = `(o.payment_method <> 'STRIPE' OR o.payment_status = 'PAID')`;
+const ELIGIBLE_ORDER_SQL = `(o.payment_method <> 'STRIPE' OR o.payment_status IN ('PAID','REFUND_PENDING','REFUNDED'))`;
 
 function toInt(value: unknown): number {
   const num = Number(value ?? 0);

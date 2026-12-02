@@ -60,6 +60,7 @@ export async function sendNotificationWhatsApp(to: string, title: string, messag
 
   const response = await fetch(url, {
     method: 'POST',
+    signal: AbortSignal.timeout(10_000),
     headers: {
       Authorization: `Basic ${credentials}`,
       Accept: 'application/json',
@@ -72,6 +73,8 @@ export async function sendNotificationWhatsApp(to: string, title: string, messag
       message_type: 'text',
       text,
     }),
+  }).catch(() => {
+    throw new WhatsAppDeliveryError('The Vonage WhatsApp sandbox did not respond. Try again shortly.');
   });
 
   const payload = (await response.json().catch(() => null)) as

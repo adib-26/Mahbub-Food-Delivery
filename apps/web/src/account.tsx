@@ -63,7 +63,7 @@ type Order = {
   id: string;
   status: string;
   paymentMethod?: OrderPaymentMethod;
-  paymentStatus?: 'UNPAID' | 'PAID' | 'NOT_REQUIRED';
+  paymentStatus?: 'UNPAID' | 'PAID' | 'NOT_REQUIRED' | 'REFUND_PENDING' | 'REFUNDED';
   paidAt?: string | null;
   totalCents: number;
   discountCents?: number;
@@ -1443,7 +1443,15 @@ export function OrdersPanel() {
                 </div>
                 <p className="mt-3 text-sm font-semibold text-slate-600">
                   Payment: {order.paymentMethod === 'STRIPE' ? 'Stripe' : 'Cash on delivery'}
-                  {order.paymentStatus === 'UNPAID' ? ' · awaiting payment' : order.paymentStatus === 'PAID' ? ' · paid' : ''}
+                  {order.paymentStatus === 'UNPAID'
+                    ? ' · awaiting payment'
+                    : order.paymentStatus === 'PAID'
+                      ? ' · paid'
+                      : order.paymentStatus === 'REFUND_PENDING'
+                        ? ' · refund in progress'
+                        : order.paymentStatus === 'REFUNDED'
+                          ? ' · refunded'
+                          : ''}
                 </p>
                 {order.status === 'DELIVERED' && (
                   <div className="mt-4">

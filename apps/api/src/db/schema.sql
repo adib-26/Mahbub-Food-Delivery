@@ -17,7 +17,12 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS stripe_checkout_session_id TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS stripe_payment_intent_id TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
 UPDATE orders SET payment_status='PAID', paid_at=COALESCE(paid_at, created_at) WHERE payment_method='STRIPE' AND payment_status='NOT_REQUIRED';
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='orders_payment_status_check') THEN ALTER TABLE orders ADD CONSTRAINT orders_payment_status_check CHECK (payment_status IN ('UNPAID','PAID','NOT_REQUIRED')); END IF; END $$;
+-- Card refunds: REFUND_PENDING is set in the same transaction that cancels a paid order,
+-- and REFUNDED once Stripe accepts the refund. Recreated so older databases gain the new states.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS stripe_refund_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ;
+ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_payment_status_check;
+ALTER TABLE orders ADD CONSTRAINT orders_payment_status_check CHECK (payment_status IN ('UNPAID','PAID','NOT_REQUIRED','REFUND_PENDING','REFUNDED'));
 CREATE UNIQUE INDEX IF NOT EXISTS orders_stripe_checkout_session_idx ON orders(stripe_checkout_session_id) WHERE stripe_checkout_session_id IS NOT NULL;
 -- A delivered order may receive one restaurant review and one rider review. The
 -- recipient is kept on the review row so historical ratings remain attributable
@@ -78,6 +83,10 @@ ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS delivery_radius_km NUMERIC(5,2)
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS minimum_order_cents INT NOT NULL DEFAULT 0 CHECK(minimum_order_cents >= 0);
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS status restaurant_status NOT NULL DEFAULT 'CLOSED';
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+-- When the current owner took over the restaurant. Owners only see customer details for
+-- orders placed from that point, so claiming an existing listing reveals no past customers.
+ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS owner_assigned_at TIMESTAMPTZ;
+UPDATE restaurants SET owner_assigned_at=created_at WHERE owner_user_id IS NOT NULL AND owner_assigned_at IS NULL;
 -- One owner may operate more than one restaurant. Ownership is scoped per restaurant
 -- and every owner route verifies the selected restaurant belongs to the signed-in user.
 DROP INDEX IF EXISTS restaurants_owner_user_idx;
@@ -110,6 +119,8 @@ CREATE TABLE IF NOT EXISTS menu_items (
   UNIQUE(restaurant_id, category_id, name)
 );
 CREATE INDEX IF NOT EXISTS menu_items_restaurant_sort_idx ON menu_items(restaurant_id, category_id, display_order, created_at);
+-- Last time this item's offer was broadcast to customers; enforces the promotion cooldown.
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS promotion_notified_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS menu_item_variations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   menu_item_id UUID NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
@@ -180,6 +191,8 @@ CREATE INDEX IF NOT EXISTS orders_rider_status_idx ON orders(rider_user_id, stat
 CREATE INDEX IF NOT EXISTS orders_dispatch_ready_idx ON orders(updated_at ASC)
   WHERE status='READY' AND rider_user_id IS NULL;
 CREATE INDEX IF NOT EXISTS orders_created_at_idx ON orders(created_at DESC);
+-- Lets the periodic job find card refunds that still need to be sent to Stripe.
+CREATE INDEX IF NOT EXISTS orders_refund_pending_idx ON orders(updated_at) WHERE payment_status='REFUND_PENDING';
 -- Rider operations. These records deliberately keep operational status separate from
 -- authentication so an administrator can suspend or verify a rider without changing
 -- their account role.

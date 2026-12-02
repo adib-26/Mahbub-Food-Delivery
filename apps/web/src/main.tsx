@@ -10,7 +10,7 @@ import {
   ReviewsPanel,
 } from './account';
 import { AuthorityAnalyticsPanel, OwnerAnalyticsPanel } from './analytics';
-import { api } from './api';
+import { api, ApiError, clearSession, SESSION_ENDED_EVENT, type SessionEndReason, signOut, startSession } from './api';
 import { NotificationsPanel } from './notifications';
 import { AuthoritySupportPanel, CustomerSupportPanel } from './support';
 import './styles.css';
@@ -30,8 +30,8 @@ type CustomerUser = Omit<ApiUser, 'emailVerified'> & { emailVerified: boolean };
 
 type AuthResponse = {
   user: ApiUser;
+  // The refresh token is set as an HttpOnly cookie and never appears in the response body.
   accessToken: string;
-  refreshToken: string;
 };
 
 type AccountRole = 'CUSTOMER' | 'RESTAURANT' | 'RIDER';
@@ -55,6 +55,7 @@ function App() {
   const [path, setPath] = useState(readPath);
   const [user, setUser] = useState<CustomerUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const [sessionNotice, setSessionNotice] = useState('');
   const isPublicRoute = ['/verify-email', '/forgot-password', '/reset-password', '/authority/login'].includes(path);
 
   const navigate = (nextPath: string) => {
@@ -64,10 +65,36 @@ function App() {
     setPath(readPath());
   };
 
+  const handleLogin = (nextUser: CustomerUser) => {
+    setSessionNotice('');
+    setUser(nextUser);
+  };
+
+  const handleSignOut = () => {
+    void signOut();
+    setSessionNotice('');
+    setUser(null);
+  };
+
   useEffect(() => {
     const handlePopState = () => setPath(readPath());
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // The API client raises this when the session can no longer be renewed (the refresh
+  // cookie expired or was revoked, for example by a password reset) or when the user
+  // signed out in another tab.
+  useEffect(() => {
+    const handleSessionEnded = (event: Event) => {
+      const reason = (event as CustomEvent<SessionEndReason>).detail;
+      setSessionNotice(reason === 'signed-out-elsewhere'
+        ? 'You signed out in another tab.'
+        : 'Your session has expired. Please sign in again.');
+      setUser(null);
+    };
+    window.addEventListener(SESSION_ENDED_EVENT, handleSessionEnded);
+    return () => window.removeEventListener(SESSION_ENDED_EVENT, handleSessionEnded);
   }, []);
 
   useEffect(() => {
@@ -85,8 +112,10 @@ function App() {
       .then((response) => {
         if (active) setUser(toCustomerUser(response.user));
       })
-      .catch(() => {
-        localStorage.removeItem('accessToken');
+      .catch((requestError) => {
+        // No session (or it ended): show sign-in. Other failures, such as the API being
+        // unreachable, also land here, and a reload restores the session once it recovers.
+        if (requestError instanceof ApiError && requestError.status === 401) clearSession();
         if (active) setUser(null);
       })
       .finally(() => {
@@ -101,7 +130,7 @@ function App() {
   if (path === '/verify-email') return <VerifyEmail onContinue={() => navigate('/')} />;
   if (path === '/forgot-password') return <ForgotPassword onBack={() => navigate('/')} />;
   if (path === '/reset-password') return <ResetPassword onContinue={() => navigate('/')} />;
-  if (path === '/authority/login') return <AuthorityLogin onLogin={(nextUser) => { setUser(nextUser); navigate('/authority/riders'); }} onBack={() => navigate('/')} />;
+  if (path === '/authority/login') return <AuthorityLogin onLogin={(nextUser) => { handleLogin(nextUser); navigate('/authority/riders'); }} onBack={() => navigate('/')} />;
 
   if (loading) {
     return <div className="grid min-h-screen place-items-center bg-cream text-ink">Loading your account…</div>;
@@ -109,8 +138,8 @@ function App() {
 
   if (!user) {
     return path === '/authority/riders'
-      ? <AuthorityLogin onLogin={(nextUser) => { setUser(nextUser); navigate('/authority/riders'); }} onBack={() => navigate('/')} />
-      : <Auth onLogin={setUser} onForgotPassword={() => navigate('/forgot-password')} />;
+      ? <AuthorityLogin notice={sessionNotice} onLogin={(nextUser) => { handleLogin(nextUser); navigate('/authority/riders'); }} onBack={() => navigate('/')} />
+      : <Auth notice={sessionNotice} onLogin={handleLogin} onForgotPassword={() => navigate('/forgot-password')} />;
   }
 
   if (path === '/authority/riders' && !user.isAuthorityAdmin) {
@@ -118,20 +147,11 @@ function App() {
   }
 
   return path === '/authority/riders' && user.isAuthorityAdmin ? (
-    <RiderAuthorityPage user={user} onNavigate={navigate} onSignOut={() => {
-      localStorage.removeItem('accessToken');
-      setUser(null);
-    }} />
+    <RiderAuthorityPage user={user} onNavigate={navigate} onSignOut={handleSignOut} />
   ) : user.role === 'RESTAURANT' ? (
-    <RestaurantDashboard user={user} onSignOut={() => {
-      localStorage.removeItem('accessToken');
-      setUser(null);
-    }} />
+    <RestaurantDashboard user={user} onSignOut={handleSignOut} />
   ) : user.role === 'RIDER' ? (
-    <RiderDashboard user={user} onSignOut={() => {
-      localStorage.removeItem('accessToken');
-      setUser(null);
-    }} />
+    <RiderDashboard user={user} onSignOut={handleSignOut} />
   ) : (
     <CustomerDashboard
       user={user}
@@ -141,15 +161,12 @@ function App() {
           .then((response) => setUser(toCustomerUser(response.user)))
           .catch(() => undefined);
       }}
-      onSignOut={() => {
-        localStorage.removeItem('accessToken');
-        setUser(null);
-      }}
+      onSignOut={handleSignOut}
     />
   );
 }
 
-function AuthorityLogin({ onLogin, onBack }: { onLogin: (user: CustomerUser) => void; onBack: () => void }) {
+function AuthorityLogin({ notice, onLogin, onBack }: { notice?: string; onLogin: (user: CustomerUser) => void; onBack: () => void }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -164,7 +181,7 @@ function AuthorityLogin({ onLogin, onBack }: { onLogin: (user: CustomerUser) => 
         method: 'POST',
         body: JSON.stringify({ email, password, role: 'ADMIN' }),
       });
-      localStorage.setItem('accessToken', response.accessToken);
+      startSession(response.accessToken);
       onLogin(toCustomerUser(response.user));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to sign in to the authority workspace.');
@@ -177,6 +194,7 @@ function AuthorityLogin({ onLogin, onBack }: { onLogin: (user: CustomerUser) => 
     <span className="inline-flex rounded-full bg-sage px-3 py-1 text-xs font-bold uppercase tracking-wider text-brand">Operations access</span>
     <h1 className="mt-5 text-3xl font-black text-ink">Authority sign in</h1>
     <p className="mt-3 text-slate-600">Sign in to review rider verification submissions and uploaded documents.</p>
+    {notice && <p role="status" className="mt-5 rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-800">{notice}</p>}
     <form className="mt-7" onSubmit={(event) => void submit(event)}>
       <label className="sr-only" htmlFor="authority-email">Authority email</label>
       <input id="authority-email" className="field" type="email" autoComplete="username" placeholder="Authority email" required value={email} onChange={(event) => setEmail(event.target.value)} />
@@ -190,9 +208,11 @@ function AuthorityLogin({ onLogin, onBack }: { onLogin: (user: CustomerUser) => 
 }
 
 function Auth({
+  notice,
   onLogin,
   onForgotPassword,
 }: {
+  notice?: string;
   onLogin: (user: CustomerUser) => void;
   onForgotPassword: () => void;
 }) {
@@ -202,6 +222,7 @@ function Auth({
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [registeredEmail, setRegisteredEmail] = useState('');
+  const [verificationEmailSent, setVerificationEmailSent] = useState(true);
   const resend = useResendVerification(registeredEmail);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -213,16 +234,17 @@ function Auth({
       const payload = mode === 'login'
         ? { email: form.email, password: form.password, role: accountRole }
         : { ...form, role: accountRole };
-      const response = await api<AuthResponse | { message: string }>(`/auth/${mode}`, {
+      const response = await api<AuthResponse | { message: string; verificationEmailSent?: boolean }>(`/auth/${mode}`, {
         method: 'POST',
         body: JSON.stringify(payload),
       });
 
       if (mode === 'login') {
         const login = response as AuthResponse;
-        localStorage.setItem('accessToken', login.accessToken);
+        startSession(login.accessToken);
         onLogin(toCustomerUser(login.user));
       } else {
+        setVerificationEmailSent((response as { verificationEmailSent?: boolean }).verificationEmailSent !== false);
         setRegisteredEmail(form.email.trim().toLowerCase());
         setForm((current) => ({ ...current, password: '' }));
       }
@@ -243,8 +265,17 @@ function Auth({
         </span>
         <h1 className="mt-5 text-3xl font-black text-ink">Verify your email</h1>
         <p className="mt-3 text-slate-600">
-          We sent a verification link to <strong className="text-ink">{registeredEmail}</strong>. Open it to
-          confirm your {selectedRole.label.toLowerCase()} account.
+          {verificationEmailSent ? (
+            <>
+              We sent a verification link to <strong className="text-ink">{registeredEmail}</strong>. Open it to
+              confirm your {selectedRole.label.toLowerCase()} account.
+            </>
+          ) : (
+            <>
+              Your {selectedRole.label.toLowerCase()} account is ready, but we could not send the verification email to{' '}
+              <strong className="text-ink">{registeredEmail}</strong>. Use the button below to send it again.
+            </>
+          )}
         </p>
         <ResendStatus resend={resend} />
         <button
@@ -275,6 +306,7 @@ function Auth({
               ? 'Stay on top of every pickup and delivery.'
               : 'Keep your menu and orders running smoothly.'}
       </p>
+      {notice && mode === 'login' && <p role="status" className="mb-5 rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-800">{notice}</p>}
       <form onSubmit={submit}>
         {mode === 'register' && (
           <>
@@ -735,7 +767,8 @@ type RiderOrder = {
   updatedAt: string;
   restaurantName: string;
   restaurantAddress: string | null;
-  customerName: string;
+  // Null in the ready-for-pickup list: contact details are released after pickup.
+  customerName: string | null;
   customerPhone: string | null;
   items: Array<{ itemName: string; quantity: number }>;
 };
@@ -1776,8 +1809,10 @@ function RiderOrderCard({
       </div>
       <p className="mt-2 text-sm font-semibold text-slate-600">Payment: {paymentMethodLabel(order.paymentMethod)}</p>
       <div className="mt-4 grid gap-4 sm:grid-cols-2">
-        <p className="text-sm text-slate-600"><span className="font-bold text-ink">Customer.</span> {order.customerName}{order.customerPhone ? ` · ${order.customerPhone}` : ''}</p>
-        <p className="text-sm text-slate-600"><span className="font-bold text-ink">Deliver to.</span> {order.deliveryAddress?.recipientName ? `${order.deliveryAddress.recipientName} · ` : ''}{formatDeliveryAddress(order.deliveryAddress)}</p>
+        {order.customerName
+          ? <p className="text-sm text-slate-600"><span className="font-bold text-ink">Customer.</span> {order.customerName}{order.customerPhone ? ` · ${order.customerPhone}` : ''}</p>
+          : <p className="text-sm text-slate-500">Customer details appear after you accept the pickup.</p>}
+        <p className="text-sm text-slate-600"><span className="font-bold text-ink">{order.customerName ? 'Deliver to.' : 'Delivery area.'}</span> {order.deliveryAddress?.recipientName ? `${order.deliveryAddress.recipientName} · ` : ''}{formatDeliveryAddress(order.deliveryAddress)}</p>
       </div>
       <ul className="mt-4 space-y-1 text-sm text-slate-600">
         {(order.items || []).map((item, index) => (

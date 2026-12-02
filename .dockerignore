@@ -1,0 +1,16 @@
+# Images build from the repository root so `npm ci` can use the workspace lockfile.
+# Keep secrets, local installs, and build output out of the build context.
+**/node_modules
+**/dist
+**/coverage
+**/uploads
+**/.DS_Store
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+.git
+.cursor
+.kiro
+venv
+docs

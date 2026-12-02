@@ -1,5 +1,4 @@
-import { Router, type Request, type Response } from 'express';
-import jwt from 'jsonwebtoken';
+import { Router, type CookieOptions, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { type PoolClient } from 'pg';
 import {
@@ -9,15 +8,25 @@ import {
   getAdminAnalytics,
   getOwnerAnalytics,
 } from './analytics';
-import { auth, hashPassword, hashToken, issueTokens, randomToken, verifyPassword } from './auth';
+import { auth, hashPassword, hashToken, issueTokens, randomToken, verifyPasswordOrPlaceholder, verifyRefreshToken } from './auth';
 import { pool, tx } from './db';
 import { geocodeAddress, GeocodeLookupError, reverseGeocode } from './geocode';
 import { sendLink, sendNotificationEmail } from './mailer';
 import {
+  deleteStoredFiles,
+  isImageDataUrl,
+  isOwnFileUrl,
+  presentFileUrl,
+  resolveImageInput,
+  StagedUploads,
+} from './storage';
+import {
   constructStripeWebhookEvent,
   createOrderCheckoutSession,
+  expireCheckoutSession,
   getStripe,
   isStripeConfigured,
+  refundCheckoutPayment,
   StripeConfigError,
   stripePublishableKey,
 } from './stripe';
@@ -42,10 +51,20 @@ const restaurantStatusSchema = z.enum(['OPEN', 'BUSY', 'CLOSED']);
 const restaurantIdQuerySchema = z.object({ restaurantId: z.string().uuid().optional() });
 const restaurantDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
 const pendingOrderExpiryHours = Math.max(1, Number(process.env.PENDING_ORDER_EXPIRY_HOURS) || 2);
+// Stripe closes a Checkout Session at its own expires_at. Waiting a little longer before
+// cancelling locally means a payment completed in the final seconds is never cancelled.
+const stripeCheckoutGraceMinutes = 5;
+const configuredPromotionCooldownHours = Number(process.env.PROMOTION_NOTIFY_COOLDOWN_HOURS);
+// Each menu item can broadcast its offer to customers at most once per cooldown window.
+const promotionNotifyCooldownHours = process.env.PROMOTION_NOTIFY_COOLDOWN_HOURS?.trim() && Number.isFinite(configuredPromotionCooldownHours)
+  ? Math.max(0, configuredPromotionCooldownHours)
+  : 24;
+// A new upload (data URL, checked by file signature), the URL the API returned for the
+// current image, or an external https URL. resolveImageInput applies the full rules.
 const restaurantImageSchema = z
   .string()
   .max(1_500_000)
-  .refine((value) => /^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/.test(value), 'Invalid image URL');
+  .refine((value) => isImageDataUrl(value) || isOwnFileUrl(value) || /^https:\/\/\S+$/.test(value), 'Upload a PNG, JPEG, or WebP image');
 const businessHoursSchema = z.record(
   z.string(),
   z.object({ open: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), close: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), closed: z.boolean().optional() }),
@@ -145,12 +164,20 @@ const riderLocationSchema = z.object({
 const riderDocumentImageSchema = z
   .string()
   .max(1_500_000)
-  .refine((value) => /^data:image\/(png|jpeg|webp);base64,/.test(value), 'Upload a PNG, JPEG, or WebP image');
+  .refine(isImageDataUrl, 'Upload a PNG, JPEG, or WebP image');
+// Rejects impossible calendar dates such as 2026-02-30, which PostgreSQL would refuse.
+const calendarDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((value) => {
+    const date = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  }, 'Enter a valid date');
 const riderVerificationSubmissionSchema = z.object({
   documents: z.array(z.object({
     documentType: z.enum(['NATIONAL_ID', 'DRIVING_LICENSE', 'VEHICLE_REGISTRATION', 'INSURANCE']),
     documentUrl: riderDocumentImageSchema,
-    expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    expiresAt: calendarDateSchema.nullable().optional(),
   })).min(1).max(1),
 });
 const riderVerificationReviewSchema = z.object({
@@ -440,6 +467,8 @@ function riderEligibilityError(profile: RiderProfileRecord) {
   return undefined;
 }
 
+const riderSuspendedError = 'Your rider account is suspended. Contact Mahbub operations to restore access.';
+
 function mapsDirectionsUrl(origin: string, destination: string, waypoint?: string) {
   const url = new URL('https://www.google.com/maps/dir/');
   url.searchParams.set('api', '1');
@@ -456,13 +485,23 @@ const riderOrderSelect = `o.id, o.status, o.payment_method AS "paymentMethod", o
   COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity) ORDER BY oi.created_at)
             FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items`;
 
+// Every online rider can see the dispatch queue, so it only shows the delivery area.
+// The customer's name, phone and street address are released after pickup (riderOrderSelect).
+const availableRiderOrderSelect = `o.id, o.status, o.payment_method AS "paymentMethod", o.total_cents AS "totalCents",
+  CASE WHEN o.delivery_address IS NULL THEN NULL ELSE jsonb_strip_nulls(jsonb_build_object(
+    'city', o.delivery_address->>'city', 'state', o.delivery_address->>'state',
+    'postalCode', o.delivery_address->>'postalCode', 'country', o.delivery_address->>'country')) END AS "deliveryAddress",
+  o.created_at AS "createdAt", o.updated_at AS "updatedAt",
+  r.name AS "restaurantName", r.address AS "restaurantAddress", NULL::text AS "customerName", NULL::text AS "customerPhone",
+  COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity) ORDER BY oi.created_at)
+            FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items`;
+
 async function availableRiderOrders() {
   return (
     await pool.query(
-      `SELECT ${riderOrderSelect}
+      `SELECT ${availableRiderOrderSelect}
        FROM orders o
        JOIN restaurants r ON r.id=o.restaurant_id
-       JOIN users customer ON customer.id=o.user_id
        WHERE o.status='READY' AND o.rider_user_id IS NULL
          AND (o.payment_method <> 'STRIPE' OR o.payment_status = 'PAID')
        ORDER BY o.updated_at ASC
@@ -492,10 +531,22 @@ async function addOrderStatusEvent(client: PoolClient, orderId: string, status: 
   );
 }
 
+// Some failures (for example an SMTP AggregateError when both IPv4 and IPv6 connections are
+// refused) have an empty message, so fall back to the inner errors or the error code.
+function describeError(error: unknown, fallback: string) {
+  if (!(error instanceof Error)) return fallback;
+  if (error.message) return error.message;
+  const inner = error instanceof AggregateError ? error.errors.map((item) => (item instanceof Error ? item.message : '')).filter(Boolean).join('; ') : '';
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+  return inner || code || fallback;
+}
+
 export async function expireStalePendingOrders() {
   const result = await tx(async (client) => {
     const notificationIds: string[] = [];
-    const unpaidCheckoutMinutes = Math.min(180, Math.max(30, Number(process.env.STRIPE_CHECKOUT_EXPIRES_MINUTES) || 30));
+    const refundOrderIds: string[] = [];
+    const unpaidCheckoutMinutes = Math.min(180, Math.max(30, Number(process.env.STRIPE_CHECKOUT_EXPIRES_MINUTES) || 30))
+      + stripeCheckoutGraceMinutes;
     const unpaid = await client.query<{ id: string }>(
       `UPDATE orders
        SET status='CANCELLED', updated_at=now()
@@ -507,10 +558,7 @@ export async function expireStalePendingOrders() {
       [unpaidCheckoutMinutes],
     );
     for (const order of unpaid.rows) {
-      await client.query(
-        'UPDATE loyalty_reward_coupons SET redeemed_order_id=NULL, redeemed_at=NULL WHERE redeemed_order_id=$1',
-        [order.id],
-      );
+      await restoreLoyaltyRewardForOrder(client, order.id);
       await addOrderStatusEvent(client, order.id, 'CANCELLED', undefined, 'Stripe checkout expired before payment was completed.');
       const notificationId = await queueOrderNotification(
         client,
@@ -521,16 +569,20 @@ export async function expireStalePendingOrders() {
       );
       if (notificationId) notificationIds.push(notificationId);
     }
-    const expired = await client.query<{ id: string }>(
+    // A card payment for an order the restaurant never answered is refunded, not kept.
+    const expired = await client.query<{ id: string; payment_status: string }>(
       `UPDATE orders
-       SET status='CANCELLED', updated_at=now()
+       SET status='CANCELLED',
+           payment_status=CASE WHEN payment_method='STRIPE' AND payment_status='PAID' THEN 'REFUND_PENDING' ELSE payment_status END,
+           updated_at=now()
        WHERE status='PENDING'
          AND (payment_method <> 'STRIPE' OR payment_status = 'PAID')
          AND created_at <= now() - ($1::numeric * interval '1 hour')
-       RETURNING id`,
+       RETURNING id, payment_status`,
       [pendingOrderExpiryHours],
     );
     for (const order of expired.rows) {
+      await restoreLoyaltyRewardForOrder(client, order.id);
       await addOrderStatusEvent(
         client,
         order.id,
@@ -540,10 +592,12 @@ export async function expireStalePendingOrders() {
       );
       const notificationId = await queueOrderNotification(client, order.id, 'ORDER_CANCELLED');
       if (notificationId) notificationIds.push(notificationId);
+      if (order.payment_status === 'REFUND_PENDING') refundOrderIds.push(order.id);
     }
-    return { count: expired.rowCount || 0, notificationIds };
+    return { count: (unpaid.rowCount || 0) + (expired.rowCount || 0), notificationIds, refundOrderIds };
   });
-  for (const notificationId of result.notificationIds) void dispatchNotification(notificationId);
+  dispatchNotificationsInBackground(result.notificationIds);
+  for (const orderId of result.refundOrderIds) void refundStripeOrder(orderId);
   return result.count;
 }
 
@@ -636,7 +690,7 @@ async function dispatchNotificationEmail(notificationId: string) {
     await pool.query(
       `UPDATE notification_deliveries SET status='FAILED', error_message=$2
        WHERE notification_id=$1 AND channel='EMAIL' AND status='QUEUED'`,
-      [notificationId, error instanceof Error ? error.message : 'Email delivery failed'],
+      [notificationId, describeError(error, 'Email delivery failed')],
     );
   }
 }
@@ -665,7 +719,7 @@ async function dispatchNotificationSms(notificationId: string) {
     await pool.query(
       `UPDATE notification_deliveries SET status='FAILED', error_message=$2
        WHERE notification_id=$1 AND channel='SMS' AND status='QUEUED'`,
-      [notificationId, error instanceof Error ? error.message : 'WhatsApp delivery failed'],
+      [notificationId, describeError(error, 'WhatsApp delivery failed')],
     );
   }
 }
@@ -677,6 +731,18 @@ async function dispatchNotification(notificationId: string) {
   ]);
 }
 
+// Broadcasts (promotions, expiry sweeps) can produce many notifications at once. A few
+// workers send them in turn so a large audience cannot exhaust the database pool or
+// open hundreds of SMTP and WhatsApp connections at the same moment.
+function dispatchNotificationsInBackground(notificationIds: string[], concurrency = 4) {
+  if (!notificationIds.length) return;
+  const queue = [...notificationIds];
+  const worker = async () => {
+    for (let id = queue.shift(); id; id = queue.shift()) await dispatchNotification(id);
+  };
+  void Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
+}
+
 async function restoreLoyaltyRewardForOrder(client: PoolClient, orderId: string) {
   await client.query(
     'UPDATE loyalty_reward_coupons SET redeemed_order_id=NULL, redeemed_at=NULL WHERE redeemed_order_id=$1',
@@ -684,20 +750,80 @@ async function restoreLoyaltyRewardForOrder(client: PoolClient, orderId: string)
   );
 }
 
-async function fulfillPaidStripeOrder(orderId: string, paymentIntentId?: string | null, amountTotal?: number | null) {
+/**
+ * Sends the refund for an order already marked REFUND_PENDING. The order is marked
+ * REFUNDED only after Stripe accepts the refund; failures stay pending and are retried
+ * by retryPendingStripeRefunds. Never throws, so it is safe to call without awaiting.
+ */
+async function refundStripeOrder(orderId: string) {
+  try {
+    const order = (
+      await pool.query<{ id: string; stripe_payment_intent_id: string | null; stripe_checkout_session_id: string | null }>(
+        `SELECT id, stripe_payment_intent_id, stripe_checkout_session_id FROM orders
+         WHERE id=$1 AND payment_method='STRIPE' AND payment_status='REFUND_PENDING'`,
+        [orderId],
+      )
+    ).rows[0];
+    if (!order) return;
+    const refund = await refundCheckoutPayment({
+      orderId: order.id,
+      paymentIntentId: order.stripe_payment_intent_id,
+      checkoutSessionId: order.stripe_checkout_session_id,
+    });
+    await pool.query(
+      `UPDATE orders SET payment_status='REFUNDED', stripe_refund_id=$2, refunded_at=now(), updated_at=now()
+       WHERE id=$1 AND payment_status='REFUND_PENDING'`,
+      [order.id, refund.id],
+    );
+    console.info(JSON.stringify({ level: 'info', event: 'stripe_refund_created', orderId: order.id, refundId: refund.id }));
+  } catch (error) {
+    console.error(JSON.stringify({ level: 'error', event: 'stripe_refund_failed', orderId, error: describeError(error, 'Unknown error') }));
+  }
+}
+
+export async function retryPendingStripeRefunds() {
+  if (!isStripeConfigured()) return 0;
+  const pending = await pool.query<{ id: string }>(
+    `SELECT id FROM orders WHERE payment_method='STRIPE' AND payment_status='REFUND_PENDING'
+     ORDER BY updated_at ASC LIMIT 50`,
+  );
+  for (const order of pending.rows) await refundStripeOrder(order.id);
+  return pending.rowCount || 0;
+}
+
+type StripePaymentOutcome = { notificationId?: string; refundOrderId?: string };
+
+function completeStripePaymentOutcome(outcome: StripePaymentOutcome | undefined) {
+  if (outcome?.notificationId) void dispatchNotification(outcome.notificationId);
+  if (outcome?.refundOrderId) void refundStripeOrder(outcome.refundOrderId);
+}
+
+async function fulfillPaidStripeOrder(orderId: string, paymentIntentId?: string | null, amountTotal?: number | null): Promise<StripePaymentOutcome> {
   return tx(async (client) => {
     const order = (
-      await client.query<{ id: string; total_cents: number; payment_status: string }>(
-        `SELECT id, total_cents, payment_status FROM orders
+      await client.query<{ id: string; total_cents: number; payment_status: string; status: string }>(
+        `SELECT id, total_cents, payment_status, status FROM orders
          WHERE id=$1 AND payment_method='STRIPE' FOR UPDATE`,
         [orderId],
       )
     ).rows[0];
-    if (!order) return undefined;
-    if (order.payment_status === 'PAID') return undefined;
-    if (order.payment_status !== 'UNPAID') return undefined;
+    if (!order) return {};
+    // Already handled (PAID or refunding). Stripe retries and the success-page sync both land here.
+    if (order.payment_status !== 'UNPAID') return {};
     if (typeof amountTotal === 'number' && amountTotal !== order.total_cents) {
       throw new OrderValidationError('Stripe payment amount does not match this order.');
+    }
+    if (order.status !== 'PENDING') {
+      // The customer paid after the order was cancelled (for example by returning to the
+      // Stripe tab after the cancel page ran). Keep the payment on record and refund it.
+      await client.query(
+        `UPDATE orders
+         SET payment_status='REFUND_PENDING', paid_at=now(), stripe_payment_intent_id=COALESCE($2, stripe_payment_intent_id), updated_at=now()
+         WHERE id=$1`,
+        [order.id, paymentIntentId || null],
+      );
+      await addOrderStatusEvent(client, order.id, order.status, undefined, 'Stripe payment arrived after the order was cancelled. A refund has been started.');
+      return { refundOrderId: order.id };
     }
     await client.query(
       `UPDATE orders
@@ -706,7 +832,7 @@ async function fulfillPaidStripeOrder(orderId: string, paymentIntentId?: string 
       [order.id, paymentIntentId || null],
     );
     await addOrderStatusEvent(client, order.id, 'PENDING', undefined, 'Stripe payment received.');
-    return queueOrderNotification(client, order.id, 'ORDER_PLACED');
+    return { notificationId: await queueOrderNotification(client, order.id, 'ORDER_PLACED') };
   });
 }
 
@@ -740,7 +866,7 @@ export async function applyPaidCheckoutSession(session: {
   payment_status?: string | null;
   amount_total?: number | null;
   payment_intent?: unknown;
-}) {
+}): Promise<StripePaymentOutcome | undefined> {
   const orderId = session.metadata?.orderId || session.client_reference_id;
   if (!orderId || (session.payment_status !== 'paid' && session.payment_status !== 'no_payment_required')) return undefined;
   return fulfillPaidStripeOrder(orderId, stripePaymentIntentId(session.payment_intent), session.amount_total ?? null);
@@ -754,8 +880,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
     const event = constructStripeWebhookEvent(req.body, signature);
     if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
       const session = event.data.object as { metadata?: Record<string, string> | null; client_reference_id?: string | null; payment_status?: string | null; amount_total?: number | null; payment_intent?: unknown };
-      const notificationId = await applyPaidCheckoutSession(session);
-      if (notificationId) void dispatchNotification(notificationId);
+      completeStripePaymentOutcome(await applyPaidCheckoutSession(session));
     }
     if (event.type === 'checkout.session.expired' || event.type === 'checkout.session.async_payment_failed') {
       const session = event.data.object as { metadata?: Record<string, string> | null; client_reference_id?: string | null };
@@ -777,9 +902,9 @@ export async function handleStripeWebhook(req: Request, res: Response) {
 
 async function queueOrderNotification(client: PoolClient, orderId: string, type: NotificationType, actorUserId?: string, cancellationReason?: string) {
   const order = (
-    await client.query<{ user_id: string; restaurant_id: string | null; rider_user_id: string | null; restaurant_name: string; actor_name: string | null }>(
+    await client.query<{ user_id: string; restaurant_id: string | null; rider_user_id: string | null; restaurant_name: string; actor_name: string | null; payment_status: string }>(
       `SELECT o.user_id, o.restaurant_id, o.rider_user_id, COALESCE(r.name, 'Your restaurant') AS restaurant_name,
-              actor.full_name AS actor_name
+              actor.full_name AS actor_name, o.payment_status
        FROM orders o
        LEFT JOIN restaurants r ON r.id=o.restaurant_id
        LEFT JOIN users actor ON actor.id=$2
@@ -796,6 +921,7 @@ async function queueOrderNotification(client: PoolClient, orderId: string, type:
     : reviewTargets.length === 1
       ? ` You can now rate ${reviewTargets[0] === 'RESTAURANT' ? 'the restaurant' : 'your rider'}.`
       : '';
+  const refundNotice = order.payment_status === 'REFUND_PENDING' ? ' Your card payment is being refunded in full.' : '';
   const copy: Record<NotificationType, { title: string; message: string }> = {
     ORDER_PLACED: { title: 'Order placed', message: `Your order from ${order.restaurant_name} is in the queue. We’ll keep you posted.` },
     ORDER_ACCEPTED: { title: 'Order accepted', message: `${order.restaurant_name} accepted your order and the kitchen is getting started.` },
@@ -804,8 +930,8 @@ async function queueOrderNotification(client: PoolClient, orderId: string, type:
     ORDER_CANCELLED: {
       title: 'Order cancelled',
       message: cancellationReason
-        ? `Your order from ${order.restaurant_name} was cancelled. ${cancellationReason}`
-        : `Your order from ${order.restaurant_name} was cancelled. Please try another restaurant.`,
+        ? `Your order from ${order.restaurant_name} was cancelled. ${cancellationReason}${refundNotice}`
+        : `Your order from ${order.restaurant_name} was cancelled.${refundNotice} Please try another restaurant.`,
     },
     PROMOTION: { title: 'New promotion for you', message: 'A fresh Mahbub offer is waiting for your next meal.' },
   };
@@ -840,12 +966,28 @@ function shouldNotifyPromotion(previous: StoredMenuDiscount | undefined, next: M
 async function queueRestaurantPromotionNotifications(
   client: PoolClient,
   input: { restaurantId: string; menuItemId: string; itemName: string; discount: NonNullable<MenuItemInput['discount']> },
-) {
+): Promise<{ notificationIds: string[]; throttled: boolean }> {
   const restaurant = (
     await client.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [input.restaurantId])
   ).rows[0];
-  if (!restaurant) return [];
-  const recipients = await client.query<{ id: string }>("SELECT id FROM users WHERE role='CUSTOMER' ORDER BY created_at");
+  if (!restaurant) return { notificationIds: [], throttled: false };
+  // Claim this item's broadcast slot atomically. Editing the discount again, or pressing
+  // "Notify customers" repeatedly, cannot message every customer more than once per window.
+  const slot = await client.query(
+    `UPDATE menu_items SET promotion_notified_at=now()
+     WHERE id=$1 AND restaurant_id=$2
+       AND (promotion_notified_at IS NULL OR promotion_notified_at <= now() - ($3::numeric * interval '1 hour'))
+     RETURNING id`,
+    [input.menuItemId, input.restaurantId, promotionNotifyCooldownHours],
+  );
+  if (!slot.rowCount) return { notificationIds: [], throttled: true };
+  // Customers who switched promotions off receive nothing, including the in-app entry.
+  const recipients = await client.query<{ id: string }>(
+    `SELECT u.id FROM users u
+     LEFT JOIN notification_preferences p ON p.user_id=u.id
+     WHERE u.role='CUSTOMER' AND COALESCE(p.promotions_enabled, true)
+     ORDER BY u.created_at`,
+  );
   const offer = input.discount.discountType === 'PERCENTAGE'
     ? `${input.discount.value}% off ${input.itemName}`
     : `RM ${(input.discount.value / 100).toFixed(2)} off ${input.itemName}`;
@@ -872,7 +1014,7 @@ async function queueRestaurantPromotionNotifications(
     });
     notificationIds.push(notificationId);
   }
-  return notificationIds;
+  return { notificationIds, throttled: false };
 }
 
 async function writeMenuItemConfiguration(client: PoolClient, menuItemId: string, body: MenuItemInput) {
@@ -915,6 +1057,17 @@ async function writeMenuItemConfiguration(client: PoolClient, menuItemId: string
       [menuItemId, body.discount.discountType, body.discount.value, body.discount.startsAt, body.discount.endsAt || null, body.discount.isActive],
     );
   }
+}
+
+// Image columns hold stored-file references (or legacy/external URLs). Responses carry URLs
+// the browser can load: stable public links, or short-lived signed links for private files.
+function withRestaurantImageUrls<T extends object>(row: T): T {
+  const record = row as Record<string, unknown>;
+  return { ...row, logoUrl: presentFileUrl(record.logoUrl as string | null), bannerUrl: presentFileUrl(record.bannerUrl as string | null) };
+}
+
+function withMenuItemImageUrl<T extends object>(row: T): T {
+  return { ...row, imageUrl: presentFileUrl((row as Record<string, unknown>).imageUrl as string | null) };
 }
 
 function effectiveBasePrice(basePriceCents: number, discount: { discount_type: string | null; value: number | null; starts_at: Date | null; ends_at: Date | null; is_active: boolean | null }) {
@@ -962,6 +1115,45 @@ async function sendVerificationEmail(user: { id: string; email: string }) {
   await sendLink(user.email, 'Verify your Mahbub email', verificationPath(token));
 }
 
+// The refresh token lives only in an HttpOnly cookie, so page scripts (including injected
+// ones) can never read it. It is scoped to the auth routes, which are the only endpoints
+// that use it. SameSite=Strict keeps other sites from sending it; the CORS origin check in
+// server.ts rejects requests from untrusted origins as well.
+const refreshCookieName = 'mahbub_refresh';
+const refreshCookieMaxAgeMs = 30 * 24 * 60 * 60 * 1000;
+
+function refreshCookieOptions(): CookieOptions {
+  const configured = (process.env.AUTH_COOKIE_SAME_SITE || 'strict').trim().toLowerCase();
+  const sameSite = configured === 'lax' || configured === 'none' ? configured : 'strict';
+  const secure = process.env.AUTH_COOKIE_SECURE?.trim()
+    ? process.env.AUTH_COOKIE_SECURE.trim() === 'true'
+    : process.env.NODE_ENV === 'production';
+  // Browsers only accept SameSite=None together with Secure.
+  return { httpOnly: true, sameSite, secure: secure || sameSite === 'none', path: '/api/auth' };
+}
+
+function setRefreshCookie(res: Response, refreshToken: string) {
+  res.cookie(refreshCookieName, refreshToken, { ...refreshCookieOptions(), maxAge: refreshCookieMaxAgeMs });
+}
+
+function clearRefreshCookie(res: Response) {
+  res.clearCookie(refreshCookieName, refreshCookieOptions());
+}
+
+function readRefreshCookie(req: Request) {
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const separator = part.indexOf('=');
+    if (separator > 0 && part.slice(0, separator).trim() === refreshCookieName) {
+      try {
+        return decodeURIComponent(part.slice(separator + 1).trim());
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
 router.post('/auth/register', async (req, res, next) => {
   try {
     const body = z
@@ -994,11 +1186,18 @@ router.post('/auth/register', async (req, res, next) => {
       return created;
     });
 
-    await sendVerificationEmail(user);
-    return res.status(201).json({
-      user,
-      message: 'Registration successful. Check your email to verify your account.',
-    });
+    let message = 'Registration successful. Check your email to verify your account.';
+    let verificationEmailSent = true;
+    try {
+      await sendVerificationEmail(user);
+    } catch (emailError) {
+      // The account already exists at this point. Failing the request would make the
+      // customer's retry hit "Email already registered", so report the email problem instead.
+      console.error(JSON.stringify({ level: 'error', event: 'verification_email_failed', userId: user.id, error: describeError(emailError, 'Unknown error') }));
+      message = 'Registration successful, but the verification email could not be sent. Use “Resend verification email” to try again.';
+      verificationEmailSent = false;
+    }
+    return res.status(201).json({ user, message, verificationEmailSent });
   } catch (error) {
     if (error instanceof WhatsAppDeliveryError) return res.status(400).json({ error: error.message });
     next(error);
@@ -1010,7 +1209,7 @@ router.post('/auth/login', async (req, res, next) => {
     const body = z.object({ email: emailSchema, password: passwordSchema, role: accountRoleSchema.optional() }).parse(req.body);
     const user = (await pool.query('SELECT * FROM users WHERE email=$1', [body.email])).rows[0];
 
-    if (!user || !(await verifyPassword(body.password, user.password_hash))) {
+    if (!(await verifyPasswordOrPlaceholder(body.password, user?.password_hash))) {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
@@ -1033,6 +1232,7 @@ router.post('/auth/login', async (req, res, next) => {
 
     const tokens = issueTokens(user.id);
     await createToken(user.id, 'REFRESH', tokens.refreshToken, 24 * 30);
+    setRefreshCookie(res, tokens.refreshToken);
     return res.json({
       user: {
         id: user.id,
@@ -1045,7 +1245,8 @@ router.post('/auth/login', async (req, res, next) => {
         emailVerified: Boolean(user.email_verified_at),
         emailVerifiedAt: user.email_verified_at,
       },
-      ...tokens,
+      // The refresh token is only in the cookie. The short-lived access token is kept in memory by the client.
+      accessToken: tokens.accessToken,
     });
   } catch (error) {
     next(error);
@@ -1178,28 +1379,58 @@ router.post('/auth/reset-password', async (req, res, next) => {
   }
 });
 
-router.post('/auth/refresh', async (req, res) => {
+router.post('/auth/refresh', async (req, res, next) => {
+  const refreshToken = readRefreshCookie(req);
+  let userId: string;
   try {
-    const { refreshToken } = z.object({ refreshToken: z.string() }).parse(req.body);
-    const payload = jwt.verify(
-      refreshToken,
-      process.env.JWT_REFRESH_SECRET || 'dev-refresh-secret',
-    ) as jwt.JwtPayload;
-    const valid = await pool.query(
-      "SELECT id FROM auth_tokens WHERE user_id=$1 AND token_hash=$2 AND type='REFRESH' AND consumed_at IS NULL AND expires_at>now()",
-      [payload.sub, hashToken(refreshToken)],
-    );
-
-    if (!valid.rowCount) return res.status(401).json({ error: 'Invalid refresh token' });
-
-    await pool.query('UPDATE auth_tokens SET consumed_at=now() WHERE token_hash=$1', [
-      hashToken(refreshToken),
-    ]);
-    const tokens = issueTokens(String(payload.sub));
-    await createToken(String(payload.sub), 'REFRESH', tokens.refreshToken, 24 * 30);
-    return res.json(tokens);
+    if (!refreshToken || refreshToken.length > 2_000) throw new Error('Missing refresh token');
+    userId = verifyRefreshToken(refreshToken);
   } catch {
-    return res.status(401).json({ error: 'Invalid refresh token' });
+    clearRefreshCookie(res);
+    return res.status(401).json({ error: 'Your session has ended. Please sign in again.' });
+  }
+  try {
+    // Consume the presented token and store its replacement in one transaction. The
+    // conditional UPDATE makes each refresh token single-use even when requests race.
+    const tokens = await tx(async (client) => {
+      const consumed = await client.query(
+        `UPDATE auth_tokens SET consumed_at=now()
+         WHERE user_id=$1 AND token_hash=$2 AND type='REFRESH' AND consumed_at IS NULL AND expires_at>now()
+         RETURNING id`,
+        [userId, hashToken(refreshToken)],
+      );
+      if (consumed.rowCount !== 1) return undefined;
+      const issued = issueTokens(userId);
+      await client.query(
+        "INSERT INTO auth_tokens(user_id, token_hash, type, expires_at) VALUES($1, $2, 'REFRESH', now() + interval '30 days')",
+        [userId, hashToken(issued.refreshToken)],
+      );
+      return issued;
+    });
+    // No Set-Cookie on a lost race: another tab may already hold the replacement token, and
+    // clearing the cookie here would sign that tab out as well.
+    if (!tokens) return res.status(401).json({ error: 'Your session has ended. Please sign in again.' });
+    setRefreshCookie(res, tokens.refreshToken);
+    return res.json({ accessToken: tokens.accessToken });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Revokes this browser's refresh token and removes the cookie. Safe to call without a session.
+router.post('/auth/logout', async (req, res, next) => {
+  try {
+    const refreshToken = readRefreshCookie(req);
+    if (refreshToken && refreshToken.length <= 2_000) {
+      await pool.query(
+        "UPDATE auth_tokens SET consumed_at=now() WHERE token_hash=$1 AND type='REFRESH' AND consumed_at IS NULL",
+        [hashToken(refreshToken)],
+      );
+    }
+    clearRefreshCookie(res);
+    return res.status(204).end();
+  } catch (error) {
+    next(error);
   }
 });
 
@@ -1371,10 +1602,23 @@ router.put('/notification-preferences', auth, async (req, res, next) => {
   }
 });
 
+// Each test message costs money and lands on a real phone, so allow one per user per minute.
+const whatsappTestCooldownMs = 60_000;
+const lastWhatsAppTestAt = new Map<string, number>();
+
 router.post('/notification-preferences/test-whatsapp', auth, async (req, res, next) => {
   try {
+    const now = Date.now();
+    const previous = lastWhatsAppTestAt.get(req.userId!);
+    if (previous && now - previous < whatsappTestCooldownMs) {
+      const seconds = Math.ceil((whatsappTestCooldownMs - (now - previous)) / 1000);
+      return res.status(429).json({ error: `Please wait ${seconds} seconds before sending another test message.` });
+    }
     const user = (await pool.query('SELECT phone FROM users WHERE id=$1', [req.userId])).rows[0];
     if (!user?.phone) return res.status(400).json({ error: 'Save a WhatsApp number first.' });
+    if (!isWhatsAppConfigured()) throw new WhatsAppConfigError();
+    lastWhatsAppTestAt.set(req.userId!, now);
+    for (const [userId, sentAt] of lastWhatsAppTestAt) if (now - sentAt >= whatsappTestCooldownMs) lastWhatsAppTestAt.delete(userId);
     const result = await sendNotificationWhatsApp(
       user.phone,
       'WhatsApp connected',
@@ -1388,17 +1632,27 @@ router.post('/notification-preferences/test-whatsapp', auth, async (req, res, ne
   }
 });
 
+// These callbacks are unauthenticated, so they only log a bounded, JSON-encoded summary
+// (a raw template string would let a caller inject fake log lines).
+const webhookLogValue = (value: unknown, fallback: string) => (typeof value === 'string' && value ? value.slice(0, 200) : fallback);
+
 router.post('/webhooks/vonage/inbound', (req, res) => {
-  const from = typeof req.body?.from === 'string' ? req.body.from : 'unknown';
-  const text = typeof req.body?.text === 'string' ? req.body.text : req.body?.message_type || 'inbound';
-  console.info(`Vonage WhatsApp inbound from ${from}: ${text}`);
+  console.info(JSON.stringify({
+    level: 'info',
+    event: 'vonage_whatsapp_inbound',
+    from: webhookLogValue(req.body?.from, 'unknown'),
+    text: webhookLogValue(req.body?.text, webhookLogValue(req.body?.message_type, 'inbound')),
+  }));
   return res.status(200).json({ ok: true });
 });
 
 router.post('/webhooks/vonage/status', (req, res) => {
-  const uuid = req.body?.message_uuid || req.body?.messageId || 'unknown';
-  const status = req.body?.status || 'unknown';
-  console.info(`Vonage WhatsApp status ${uuid}: ${status}`);
+  console.info(JSON.stringify({
+    level: 'info',
+    event: 'vonage_whatsapp_status',
+    messageId: webhookLogValue(req.body?.message_uuid ?? req.body?.messageId, 'unknown'),
+    status: webhookLogValue(req.body?.status, 'unknown'),
+  }));
   return res.status(200).json({ ok: true });
 });
 
@@ -1425,7 +1679,10 @@ router.get('/owner/restaurants', auth, async (req, res, next) => {
        GROUP BY r.id
        ORDER BY r.name`,
     );
-    return res.json({ restaurants: restaurants.rows, availableRestaurants: availableRestaurants.rows });
+    return res.json({
+      restaurants: restaurants.rows.map(withRestaurantImageUrls),
+      availableRestaurants: availableRestaurants.rows.map(withRestaurantImageUrls),
+    });
   } catch (error) {
     next(error);
   }
@@ -1433,40 +1690,59 @@ router.get('/owner/restaurants', auth, async (req, res, next) => {
 
 router.get('/owner/restaurant', auth, async (req, res, next) => {
   try {
-    const { restaurantId } = restaurantIdQuerySchema.parse(req.query);
+    // Resolve the restaurant exactly like the other owner routes (the requested one, or the
+    // owner's first), so multi-restaurant owners never get an arbitrary row back.
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
+    if (!restaurantId) return res.json({ restaurant: null });
     const restaurant = (
       await pool.query(
         `SELECT id, name, description, phone, address, city,
                 logo_url AS "logoUrl", banner_url AS "bannerUrl", business_hours AS "businessHours",
                 cuisine_categories AS "cuisineCategories", delivery_radius_km::float AS "deliveryRadiusKm",
                 minimum_order_cents AS "minimumOrderCents", status, created_at AS "createdAt", updated_at AS "updatedAt"
-         FROM restaurants WHERE owner_user_id=$1 AND ($2::uuid IS NULL OR id=$2)`,
-        [req.userId, restaurantId || null],
+         FROM restaurants WHERE id=$1 AND owner_user_id=$2`,
+        [restaurantId, req.userId],
       )
     ).rows[0];
-    return res.json({ restaurant: restaurant || null });
+    return res.json({ restaurant: restaurant ? withRestaurantImageUrls(restaurant) : null });
   } catch (error) {
     next(error);
   }
 });
 
+const riderRestaurantError = 'Rider accounts cannot manage restaurants. Sign in with a restaurant owner account.';
+const restaurantProfileColumns = `id, name, description, phone, address, city, logo_url AS "logoUrl", banner_url AS "bannerUrl",
+  business_hours AS "businessHours", cuisine_categories AS "cuisineCategories", delivery_radius_km::float AS "deliveryRadiusKm",
+  minimum_order_cents AS "minimumOrderCents", status, created_at AS "createdAt", updated_at AS "updatedAt"`;
+
 router.post('/owner/restaurant', auth, async (req, res, next) => {
   try {
     const body = restaurantProfileSchema.parse(req.body);
-    const restaurant = await tx(async (client) => {
-      await client.query("UPDATE users SET role='RESTAURANT', updated_at=now() WHERE id=$1", [req.userId]);
-      return (
-        await client.query(
-          `INSERT INTO restaurants(owner_user_id, name, description, phone, address, city, logo_url, banner_url, business_hours, cuisine_categories, cuisine, delivery_radius_km, minimum_order_cents, status)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-           RETURNING id, name, description, phone, address, city, logo_url AS "logoUrl", banner_url AS "bannerUrl",
-                     business_hours AS "businessHours", cuisine_categories AS "cuisineCategories", delivery_radius_km::float AS "deliveryRadiusKm",
-                     minimum_order_cents AS "minimumOrderCents", status, created_at AS "createdAt", updated_at AS "updatedAt"`,
-          [req.userId, body.name, body.description || null, body.phone, body.address, body.city, body.logoUrl || null, body.bannerUrl || null, JSON.stringify(body.businessHours), body.cuisineCategories, body.cuisineCategories[0], body.deliveryRadiusKm, body.minimumOrderCents, body.status],
-        )
-      ).rows[0];
-    });
-    return res.status(201).json({ restaurant });
+    // Taking on a restaurant switches the account to the owner role, which would strand a
+    // rider's active delivery and remove their rider workspace.
+    if (await isRider(req.userId!)) return res.status(403).json({ error: riderRestaurantError });
+    const uploads = await StagedUploads.stage({ logo: body.logoUrl, banner: body.bannerUrl }, 'public');
+    let restaurant;
+    try {
+      const logo = resolveImageInput(body.logoUrl, null, uploads, 'logo');
+      const banner = resolveImageInput(body.bannerUrl, null, uploads, 'banner');
+      restaurant = await tx(async (client) => {
+        await client.query("UPDATE users SET role='RESTAURANT', updated_at=now() WHERE id=$1", [req.userId]);
+        return (
+          await client.query(
+            `INSERT INTO restaurants(owner_user_id, name, description, phone, address, city, logo_url, banner_url, business_hours, cuisine_categories, cuisine, delivery_radius_km, minimum_order_cents, status, owner_assigned_at)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now())
+             RETURNING ${restaurantProfileColumns}`,
+            [req.userId, body.name, body.description || null, body.phone, body.address, body.city, logo, banner, JSON.stringify(body.businessHours), body.cuisineCategories, body.cuisineCategories[0], body.deliveryRadiusKm, body.minimumOrderCents, body.status],
+          )
+        ).rows[0];
+      });
+    } catch (error) {
+      await uploads.discard();
+      throw error;
+    }
+    await uploads.settle();
+    return res.status(201).json({ restaurant: withRestaurantImageUrls(restaurant) });
   } catch (error) {
     next(error);
   }
@@ -1474,23 +1750,51 @@ router.post('/owner/restaurant', auth, async (req, res, next) => {
 
 router.put('/owner/restaurant', auth, async (req, res, next) => {
   try {
-    const { restaurantId } = restaurantIdQuerySchema.parse(req.query);
+    const { restaurantId: requestedRestaurantId } = restaurantIdQuerySchema.parse(req.query);
     const body = restaurantProfileSchema.parse(req.body);
-    const restaurant = (
-      await pool.query(
-        `UPDATE restaurants
-         SET name=$2, description=$3, phone=$4, address=$5, city=$6, logo_url=$7, banner_url=$8,
-             business_hours=$9, cuisine_categories=$10, cuisine=$11, delivery_radius_km=$12,
-             minimum_order_cents=$13, status=$14, updated_at=now()
-         WHERE owner_user_id=$1 AND ($15::uuid IS NULL OR id=$15)
-         RETURNING id, name, description, phone, address, city, logo_url AS "logoUrl", banner_url AS "bannerUrl",
-                   business_hours AS "businessHours", cuisine_categories AS "cuisineCategories", delivery_radius_km::float AS "deliveryRadiusKm",
-                   minimum_order_cents AS "minimumOrderCents", status, created_at AS "createdAt", updated_at AS "updatedAt"`,
-        [req.userId, body.name, body.description || null, body.phone, body.address, body.city, body.logoUrl || null, body.bannerUrl || null, JSON.stringify(body.businessHours), body.cuisineCategories, body.cuisineCategories[0], body.deliveryRadiusKm, body.minimumOrderCents, body.status, restaurantId || null],
-      )
-    ).rows[0];
-    if (!restaurant) return res.status(404).json({ error: 'Restaurant profile not found' });
-    return res.json({ restaurant });
+    // Without this, a request with no ?restaurantId would overwrite every restaurant the owner manages.
+    const restaurantId = await ownedRestaurantId(req.userId!, requestedRestaurantId);
+    if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    const uploads = await StagedUploads.stage({ logo: body.logoUrl, banner: body.bannerUrl }, 'public');
+    let result;
+    try {
+      result = await tx(async (client) => {
+        // Lock the row so the "is this image unchanged?" decision matches the value being replaced.
+        const current = (
+          await client.query<{ logo_url: string | null; banner_url: string | null }>(
+            'SELECT logo_url, banner_url FROM restaurants WHERE id=$1 AND owner_user_id=$2 FOR UPDATE',
+            [restaurantId, req.userId],
+          )
+        ).rows[0];
+        if (!current) return undefined;
+        const logo = resolveImageInput(body.logoUrl, current.logo_url, uploads, 'logo');
+        const banner = resolveImageInput(body.bannerUrl, current.banner_url, uploads, 'banner');
+        const restaurant = (
+          await client.query(
+            `UPDATE restaurants
+             SET name=$2, description=$3, phone=$4, address=$5, city=$6, logo_url=$7, banner_url=$8,
+                 business_hours=$9, cuisine_categories=$10, cuisine=$11, delivery_radius_km=$12,
+                 minimum_order_cents=$13, status=$14, updated_at=now()
+             WHERE owner_user_id=$1 AND id=$15
+             RETURNING ${restaurantProfileColumns}`,
+            [req.userId, body.name, body.description || null, body.phone, body.address, body.city, logo, banner, JSON.stringify(body.businessHours), body.cuisineCategories, body.cuisineCategories[0], body.deliveryRadiusKm, body.minimumOrderCents, body.status, restaurantId],
+          )
+        ).rows[0];
+        const replaced = [current.logo_url !== logo ? current.logo_url : null, current.banner_url !== banner ? current.banner_url : null];
+        return { restaurant, replaced };
+      });
+    } catch (error) {
+      await uploads.discard();
+      throw error;
+    }
+    if (!result) {
+      await uploads.discard();
+      return res.status(404).json({ error: 'Restaurant profile not found' });
+    }
+    await uploads.settle();
+    // Old images are removed only after the new values are committed.
+    await deleteStoredFiles(result.replaced);
+    return res.json({ restaurant: withRestaurantImageUrls(result.restaurant) });
   } catch (error) {
     next(error);
   }
@@ -1499,21 +1803,27 @@ router.put('/owner/restaurant', auth, async (req, res, next) => {
 router.post('/owner/restaurant/:id/claim', auth, async (req, res, next) => {
   try {
     const restaurantId = z.string().uuid().parse(req.params.id);
-    const restaurant = (
-      await pool.query(
-        `UPDATE restaurants
-         SET owner_user_id=$2, updated_at=now()
-         WHERE id=$1 AND owner_user_id IS NULL
-         RETURNING id, name, description, phone, address, city, logo_url AS "logoUrl", banner_url AS "bannerUrl",
-                   business_hours AS "businessHours", cuisine_categories AS "cuisineCategories",
-                   delivery_radius_km::float AS "deliveryRadiusKm", minimum_order_cents AS "minimumOrderCents",
-                   status, created_at AS "createdAt", updated_at AS "updatedAt"`,
-        [restaurantId, req.userId],
-      )
-    ).rows[0];
+    if (await isRider(req.userId!)) return res.status(403).json({ error: riderRestaurantError });
+    const restaurant = await tx(async (client) => {
+      // owner_assigned_at scopes the new owner's order list to orders placed from now on,
+      // so claiming a listing never reveals earlier customers' names, phones or addresses.
+      const claimed = (
+        await client.query(
+          `UPDATE restaurants
+           SET owner_user_id=$2, owner_assigned_at=now(), updated_at=now()
+           WHERE id=$1 AND owner_user_id IS NULL
+           RETURNING id, name, description, phone, address, city, logo_url AS "logoUrl", banner_url AS "bannerUrl",
+                     business_hours AS "businessHours", cuisine_categories AS "cuisineCategories",
+                     delivery_radius_km::float AS "deliveryRadiusKm", minimum_order_cents AS "minimumOrderCents",
+                     status, created_at AS "createdAt", updated_at AS "updatedAt"`,
+          [restaurantId, req.userId],
+        )
+      ).rows[0];
+      if (claimed) await client.query("UPDATE users SET role='RESTAURANT', updated_at=now() WHERE id=$1", [req.userId]);
+      return claimed;
+    });
     if (!restaurant) return res.status(409).json({ error: 'This restaurant is already managed or no longer available.' });
-    await pool.query("UPDATE users SET role='RESTAURANT', updated_at=now() WHERE id=$1", [req.userId]);
-    return res.json({ restaurant });
+    return res.json({ restaurant: withRestaurantImageUrls(restaurant) });
   } catch (error) {
     next(error);
   }
@@ -1533,7 +1843,7 @@ router.get('/owner/menu', auth, async (req, res, next) => {
       pool.query(`SELECT d.menu_item_id AS "menuItemId", d.discount_type AS "discountType", d.value, d.starts_at AS "startsAt", d.ends_at AS "endsAt", d.is_active AS "isActive" FROM menu_item_discounts d JOIN menu_items i ON i.id=d.menu_item_id WHERE i.restaurant_id=$1`, [restaurantId]),
     ]);
     const items = itemResult.rows.map((item) => ({
-      ...item,
+      ...withMenuItemImageUrl(item),
       variations: variationResult.rows.filter((variation) => variation.menuItemId === item.id).map((variation) => ({
         ...variation,
         options: variationOptionResult.rows.filter((option) => option.variationId === variation.id),
@@ -1609,24 +1919,36 @@ router.post('/owner/menu/items', auth, async (req, res, next) => {
     const body = menuItemSchema.parse(req.body);
     const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
-    const item = await tx(async (client) => {
-      const category = await client.query('SELECT id FROM menu_categories WHERE id=$1 AND restaurant_id=$2', [body.categoryId, restaurantId]);
-      if (!category.rowCount) return undefined;
-      const created = (
-        await client.query<{ id: string }>(
-          `INSERT INTO menu_items(restaurant_id, category_id, name, description, image_url, base_price_cents, preparation_time_minutes, is_available, display_order)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-          [restaurantId, body.categoryId, body.name, body.description || null, body.imageUrl || null, body.basePriceCents, body.preparationTimeMinutes, body.isAvailable, body.displayOrder],
-        )
-      ).rows[0];
-      await writeMenuItemConfiguration(client, created.id, body);
-      const promotionNotificationIds = shouldNotifyPromotion(undefined, body.discount)
-        ? await queueRestaurantPromotionNotifications(client, { restaurantId, menuItemId: created.id, itemName: body.name, discount: body.discount! })
-        : [];
-      return { item: created, promotionNotificationIds };
-    });
-    if (!item) return res.status(400).json({ error: 'Choose a category from your restaurant menu' });
-    for (const notificationId of item.promotionNotificationIds) void dispatchNotification(notificationId);
+    const uploads = await StagedUploads.stage({ image: body.imageUrl }, 'public');
+    let item;
+    try {
+      const image = resolveImageInput(body.imageUrl, null, uploads, 'image');
+      item = await tx(async (client) => {
+        const category = await client.query('SELECT id FROM menu_categories WHERE id=$1 AND restaurant_id=$2', [body.categoryId, restaurantId]);
+        if (!category.rowCount) return undefined;
+        const created = (
+          await client.query<{ id: string }>(
+            `INSERT INTO menu_items(restaurant_id, category_id, name, description, image_url, base_price_cents, preparation_time_minutes, is_available, display_order)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+            [restaurantId, body.categoryId, body.name, body.description || null, image, body.basePriceCents, body.preparationTimeMinutes, body.isAvailable, body.displayOrder],
+          )
+        ).rows[0];
+        await writeMenuItemConfiguration(client, created.id, body);
+        const promotion = shouldNotifyPromotion(undefined, body.discount)
+          ? await queueRestaurantPromotionNotifications(client, { restaurantId, menuItemId: created.id, itemName: body.name, discount: body.discount! })
+          : { notificationIds: [], throttled: false };
+        return { item: created, promotionNotificationIds: promotion.notificationIds };
+      });
+    } catch (error) {
+      await uploads.discard();
+      throw error;
+    }
+    if (!item) {
+      await uploads.discard();
+      return res.status(400).json({ error: 'Choose a category from your restaurant menu' });
+    }
+    await uploads.settle();
+    dispatchNotificationsInBackground(item.promotionNotificationIds);
     return res.status(201).json({ item: item.item, promotionRecipientCount: item.promotionNotificationIds.length });
   } catch (error) {
     next(error);
@@ -1638,35 +1960,55 @@ router.put('/owner/menu/items/:id', auth, async (req, res, next) => {
     const body = menuItemSchema.parse(req.body);
     const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
-    const item = await tx(async (client) => {
-      const category = await client.query('SELECT id FROM menu_categories WHERE id=$1 AND restaurant_id=$2', [body.categoryId, restaurantId]);
-      if (!category.rowCount) return undefined;
-      const updated = (
-        await client.query<{ id: string }>(
-          `UPDATE menu_items SET category_id=$3, name=$4, description=$5, image_url=$6, base_price_cents=$7,
-             preparation_time_minutes=$8, is_available=$9, display_order=$10, updated_at=now()
-           WHERE id=$1 AND restaurant_id=$2 RETURNING id`,
-          [req.params.id, restaurantId, body.categoryId, body.name, body.description || null, body.imageUrl || null, body.basePriceCents, body.preparationTimeMinutes, body.isAvailable, body.displayOrder],
-        )
-      ).rows[0];
-      if (!updated) return undefined;
-      const previousDiscount = (
-        await client.query<StoredMenuDiscount>(
-          'SELECT discount_type, value, starts_at, ends_at, is_active FROM menu_item_discounts WHERE menu_item_id=$1 FOR UPDATE',
-          [updated.id],
-        )
-      ).rows[0];
-      await client.query('DELETE FROM menu_item_variations WHERE menu_item_id=$1', [updated.id]);
-      await client.query('DELETE FROM menu_item_add_on_groups WHERE menu_item_id=$1', [updated.id]);
-      await client.query('DELETE FROM menu_item_discounts WHERE menu_item_id=$1', [updated.id]);
-      await writeMenuItemConfiguration(client, updated.id, body);
-      const promotionNotificationIds = shouldNotifyPromotion(previousDiscount, body.discount)
-        ? await queueRestaurantPromotionNotifications(client, { restaurantId, menuItemId: updated.id, itemName: body.name, discount: body.discount! })
-        : [];
-      return { item: updated, promotionNotificationIds };
-    });
-    if (!item) return res.status(404).json({ error: 'Menu item or category not found' });
-    for (const notificationId of item.promotionNotificationIds) void dispatchNotification(notificationId);
+    const uploads = await StagedUploads.stage({ image: body.imageUrl }, 'public');
+    let item;
+    try {
+      item = await tx(async (client) => {
+        const category = await client.query('SELECT id FROM menu_categories WHERE id=$1 AND restaurant_id=$2', [body.categoryId, restaurantId]);
+        if (!category.rowCount) return undefined;
+        const current = (
+          await client.query<{ image_url: string | null }>(
+            'SELECT image_url FROM menu_items WHERE id=$1 AND restaurant_id=$2 FOR UPDATE',
+            [req.params.id, restaurantId],
+          )
+        ).rows[0];
+        if (!current) return undefined;
+        const image = resolveImageInput(body.imageUrl, current.image_url, uploads, 'image');
+        const updated = (
+          await client.query<{ id: string }>(
+            `UPDATE menu_items SET category_id=$3, name=$4, description=$5, image_url=$6, base_price_cents=$7,
+               preparation_time_minutes=$8, is_available=$9, display_order=$10, updated_at=now()
+             WHERE id=$1 AND restaurant_id=$2 RETURNING id`,
+            [req.params.id, restaurantId, body.categoryId, body.name, body.description || null, image, body.basePriceCents, body.preparationTimeMinutes, body.isAvailable, body.displayOrder],
+          )
+        ).rows[0];
+        const previousDiscount = (
+          await client.query<StoredMenuDiscount>(
+            'SELECT discount_type, value, starts_at, ends_at, is_active FROM menu_item_discounts WHERE menu_item_id=$1 FOR UPDATE',
+            [updated.id],
+          )
+        ).rows[0];
+        await client.query('DELETE FROM menu_item_variations WHERE menu_item_id=$1', [updated.id]);
+        await client.query('DELETE FROM menu_item_add_on_groups WHERE menu_item_id=$1', [updated.id]);
+        await client.query('DELETE FROM menu_item_discounts WHERE menu_item_id=$1', [updated.id]);
+        await writeMenuItemConfiguration(client, updated.id, body);
+        // An edit inside the cooldown window saves normally but does not re-broadcast the offer.
+        const promotion = shouldNotifyPromotion(previousDiscount, body.discount)
+          ? await queueRestaurantPromotionNotifications(client, { restaurantId, menuItemId: updated.id, itemName: body.name, discount: body.discount! })
+          : { notificationIds: [], throttled: false };
+        return { item: updated, promotionNotificationIds: promotion.notificationIds, replacedImage: current.image_url !== image ? current.image_url : null };
+      });
+    } catch (error) {
+      await uploads.discard();
+      throw error;
+    }
+    if (!item) {
+      await uploads.discard();
+      return res.status(404).json({ error: 'Menu item or category not found' });
+    }
+    await uploads.settle();
+    await deleteStoredFiles([item.replacedImage]);
+    dispatchNotificationsInBackground(item.promotionNotificationIds);
     return res.json({ item: item.item, promotionRecipientCount: item.promotionNotificationIds.length });
   } catch (error) {
     next(error);
@@ -1688,7 +2030,7 @@ router.post('/owner/menu/items/:id/promotion/notify', auth, async (req, res, nex
         )
       ).rows[0];
       if (!item) return undefined;
-      if (!item.is_active || (item.ends_at && item.ends_at <= new Date())) return { notificationIds: [], unavailable: true };
+      if (!item.is_active || (item.ends_at && item.ends_at <= new Date())) return { notificationIds: [], unavailable: true, throttled: false };
       const discount = {
         discountType: item.discount_type,
         value: Number(item.value),
@@ -1696,17 +2038,20 @@ router.post('/owner/menu/items/:id/promotion/notify', auth, async (req, res, nex
         endsAt: item.ends_at?.toISOString() || null,
         isActive: item.is_active,
       } satisfies NonNullable<MenuItemInput['discount']>;
-      const notificationIds = await queueRestaurantPromotionNotifications(client, {
+      const sent = await queueRestaurantPromotionNotifications(client, {
         restaurantId,
         menuItemId: item.id,
         itemName: item.name,
         discount,
       });
-      return { notificationIds, unavailable: false };
+      return { notificationIds: sent.notificationIds, unavailable: false, throttled: sent.throttled };
     });
     if (!promotion) return res.status(404).json({ error: 'An active promotion was not found for this menu item' });
     if (promotion.unavailable) return res.status(409).json({ error: 'Only active, unexpired promotions can be sent to customers' });
-    for (const notificationId of promotion.notificationIds) void dispatchNotification(notificationId);
+    if (promotion.throttled) {
+      return res.status(429).json({ error: `Customers were already notified about this offer. Each item can send one promotion every ${promotionNotifyCooldownHours} hours.` });
+    }
+    dispatchNotificationsInBackground(promotion.notificationIds);
     return res.json({ promotionRecipientCount: promotion.notificationIds.length });
   } catch (error) {
     next(error);
@@ -1717,8 +2062,12 @@ router.delete('/owner/menu/items/:id', auth, async (req, res, next) => {
   try {
     const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
-    const deleted = await pool.query('DELETE FROM menu_items WHERE id=$1 AND restaurant_id=$2 RETURNING id', [req.params.id, restaurantId]);
+    const deleted = await pool.query<{ id: string; image_url: string | null }>(
+      'DELETE FROM menu_items WHERE id=$1 AND restaurant_id=$2 RETURNING id, image_url',
+      [req.params.id, restaurantId],
+    );
     if (!deleted.rowCount) return res.status(404).json({ error: 'Menu item not found' });
+    await deleteStoredFiles(deleted.rows.map((row) => row.image_url));
     return res.status(204).end();
   } catch (error) {
     next(error);
@@ -1770,17 +2119,18 @@ router.get('/addresses', auth, async (req, res, next) => {
 
 router.post('/addresses', auth, async (req, res, next) => {
   try {
+    const maxSavedAddresses = 20;
     const body = z
       .object({
-        label: z.string().min(1),
-        recipientName: z.string().min(2),
-        phone: z.string().min(5),
-        line1: z.string().min(3),
-        line2: z.string().optional(),
-        city: z.string().min(2),
-        state: z.string().optional(),
-        postalCode: z.string().min(3),
-        country: z.string().default('Malaysia'),
+        label: z.string().trim().min(1).max(60),
+        recipientName: z.string().trim().min(2).max(100),
+        phone: z.string().trim().min(5).max(30),
+        line1: z.string().trim().min(3).max(300),
+        line2: z.string().trim().max(300).optional(),
+        city: z.string().trim().min(2).max(100),
+        state: z.string().trim().max(100).optional(),
+        postalCode: z.string().trim().min(3).max(20),
+        country: z.string().trim().min(2).max(60).default('Malaysia'),
         isDefault: z.boolean().default(false),
         latitude: z.number().finite().min(-90).max(90).optional(),
         longitude: z.number().finite().min(-180).max(180).optional(),
@@ -1791,6 +2141,10 @@ router.post('/addresses', auth, async (req, res, next) => {
       )
       .parse(req.body);
     const address = await tx(async (client) => {
+      // Lock the account row so concurrent requests cannot both pass the address cap.
+      await client.query('SELECT 1 FROM users WHERE id=$1 FOR UPDATE', [req.userId]);
+      const saved = await client.query('SELECT COUNT(*)::int AS count FROM addresses WHERE user_id=$1', [req.userId]);
+      if (Number(saved.rows[0]?.count) >= maxSavedAddresses) return undefined;
       if (body.isDefault) {
         await client.query('UPDATE addresses SET is_default=false WHERE user_id=$1', [req.userId]);
       }
@@ -1816,6 +2170,7 @@ router.post('/addresses', auth, async (req, res, next) => {
         )
       ).rows[0];
     });
+    if (!address) return res.status(409).json({ error: `You can save up to ${maxSavedAddresses} addresses. Delete one before adding another.` });
     return res.status(201).json({ address });
   } catch (error) {
     next(error);
@@ -1867,7 +2222,7 @@ router.get('/restaurants', auth, async (req, res, next) => {
        ORDER BY r.name`,
       [req.userId],
     );
-    return res.json({ restaurants: restaurants.rows });
+    return res.json({ restaurants: restaurants.rows.map(withRestaurantImageUrls) });
   } catch (error) {
     next(error);
   }
@@ -1919,12 +2274,12 @@ router.get('/restaurants/:id/menu', auth, async (req, res, next) => {
       ),
     ]);
     const items = itemResult.rows.map((item) => ({
-      ...item,
+      ...withMenuItemImageUrl(item),
       variations: variationResult.rows.filter((variation) => variation.menuItemId === item.id).map((variation) => ({ ...variation, options: variationOptionResult.rows.filter((option) => option.variationId === variation.id) })),
       addOnGroups: addOnGroupResult.rows.filter((group) => group.menuItemId === item.id).map((group) => ({ ...group, options: addOnResult.rows.filter((option) => option.addOnGroupId === group.id) })),
     }));
     return res.json({
-      restaurant: { ...restaurant, reviewSummary: reviewSummaryResult.rows[0] },
+      restaurant: { ...withRestaurantImageUrls(restaurant), reviewSummary: reviewSummaryResult.rows[0] },
       categories: categoryResult.rows.map((category) => ({ ...category, items: items.filter((item) => item.categoryId === category.id) })),
       reviews: reviewResult.rows,
     });
@@ -1979,10 +2334,17 @@ router.post('/favorites/:restaurantId', auth, async (req, res, next) => {
   try {
     const restaurantId = z.string().uuid().safeParse(req.params.restaurantId);
     if (!restaurantId.success) return res.status(400).json({ error: 'Invalid restaurant id' });
-    await pool.query('INSERT INTO favorites(user_id, restaurant_id) VALUES($1, $2) ON CONFLICT DO NOTHING', [
-      req.userId,
-      restaurantId.data,
-    ]);
+    const saved = await pool.query(
+      `INSERT INTO favorites(user_id, restaurant_id)
+       SELECT $1, id FROM restaurants WHERE id=$2
+       ON CONFLICT DO NOTHING
+       RETURNING restaurant_id`,
+      [req.userId, restaurantId.data],
+    );
+    if (!saved.rowCount) {
+      const exists = await pool.query('SELECT 1 FROM restaurants WHERE id=$1', [restaurantId.data]);
+      if (!exists.rowCount) return res.status(404).json({ error: 'Restaurant not found' });
+    }
     return res.status(201).json({ favorite: true });
   } catch (error) {
     next(error);
@@ -2092,8 +2454,7 @@ router.post('/orders/stripe/sync', auth, async (req, res, next) => {
     const owned = await pool.query('SELECT id FROM orders WHERE id=$1 AND user_id=$2', [orderId, req.userId]);
     if (!owned.rowCount) return res.status(404).json({ error: 'Order not found' });
     if (session.payment_status === 'paid' || session.payment_status === 'no_payment_required') {
-      const notificationId = await applyPaidCheckoutSession(session);
-      if (notificationId) void dispatchNotification(notificationId);
+      completeStripePaymentOutcome(await applyPaidCheckoutSession(session));
     } else if (session.status === 'expired') {
       const notificationId = await cancelUnpaidStripeOrder(orderId, 'Stripe checkout expired before payment was completed.');
       if (notificationId) void dispatchNotification(notificationId);
@@ -2118,15 +2479,28 @@ router.post('/orders/stripe/sync', auth, async (req, res, next) => {
 router.post('/orders/:id/cancel-unpaid', auth, async (req, res, next) => {
   try {
     const orderId = z.string().uuid().parse(req.params.id);
-    const owned = await pool.query(
-      `SELECT id FROM orders WHERE id=$1 AND user_id=$2 AND payment_method='STRIPE' AND payment_status='UNPAID' AND status='PENDING'`,
-      [orderId, req.userId],
-    );
-    if (!owned.rowCount) return res.status(404).json({ error: 'Unpaid Stripe order not found' });
+    const owned = (
+      await pool.query<{ id: string; stripe_checkout_session_id: string | null }>(
+        `SELECT id, stripe_checkout_session_id FROM orders
+         WHERE id=$1 AND user_id=$2 AND payment_method='STRIPE' AND payment_status='UNPAID' AND status='PENDING'`,
+        [orderId, req.userId],
+      )
+    ).rows[0];
+    if (!owned) return res.status(404).json({ error: 'Unpaid Stripe order not found' });
+    // Close the hosted checkout page first. Otherwise the customer could go back to the
+    // Stripe tab and pay for an order that has already been cancelled.
+    if (owned.stripe_checkout_session_id) {
+      const session = await expireCheckoutSession(owned.stripe_checkout_session_id);
+      if (session && (session.payment_status === 'paid' || session.payment_status === 'no_payment_required')) {
+        completeStripePaymentOutcome(await applyPaidCheckoutSession(session));
+        return res.status(409).json({ error: 'This order was already paid, so it was not cancelled.' });
+      }
+    }
     const notificationId = await cancelUnpaidStripeOrder(orderId, 'Stripe checkout was cancelled.');
     if (notificationId) void dispatchNotification(notificationId);
     return res.status(204).end();
   } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(400).json({ error: error.message });
     next(error);
   }
 });
@@ -2145,12 +2519,18 @@ router.post('/orders', auth, async (req, res, next) => {
       const customer = (await client.query<{ email: string }>('SELECT email FROM users WHERE id=$1', [req.userId])).rows[0];
       const address = (
         await client.query(
-          `SELECT label, recipient_name AS "recipientName", phone, line1, line2, city, state, postal_code AS "postalCode", country
+          `SELECT label, recipient_name AS "recipientName", phone, line1, line2, city, state, postal_code AS "postalCode", country,
+                  latitude, longitude
            FROM addresses WHERE id=$1 AND user_id=$2`,
           [body.addressId, req.userId],
         )
       ).rows[0];
       if (!address) throw new OrderValidationError('Choose one of your saved delivery addresses before checkout');
+      // Coordinates let the rider route use the exact pin. Drop them when the address has none.
+      if (address.latitude === null || address.longitude === null) {
+        delete address.latitude;
+        delete address.longitude;
+      }
 
       for (const line of body.items) {
         const menuItem = (
@@ -2173,12 +2553,11 @@ router.post('/orders', auth, async (req, res, next) => {
         restaurantName = menuItem.restaurant_name || restaurantName;
         minimumOrderCents = Number(menuItem.minimum_order_cents);
 
-        const [variationGroups, variationOptions, addOnGroups, addOns] = await Promise.all([
-          client.query(`SELECT id, name, min_selections, max_selections FROM menu_item_variations WHERE menu_item_id=$1`, [menuItem.id]),
-          client.query(`SELECT o.id, o.variation_id, o.name, o.price_delta_cents, o.is_available FROM menu_item_variation_options o JOIN menu_item_variations v ON v.id=o.variation_id WHERE v.menu_item_id=$1`, [menuItem.id]),
-          client.query(`SELECT id, name, min_selections, max_selections FROM menu_item_add_on_groups WHERE menu_item_id=$1`, [menuItem.id]),
-          client.query(`SELECT a.id, a.add_on_group_id, a.name, a.price_cents, a.is_available FROM menu_item_add_ons a JOIN menu_item_add_on_groups g ON g.id=a.add_on_group_id WHERE g.menu_item_id=$1`, [menuItem.id]),
-        ]);
+        // One transaction client runs one query at a time, so these are awaited in sequence.
+        const variationGroups = await client.query(`SELECT id, name, min_selections, max_selections FROM menu_item_variations WHERE menu_item_id=$1`, [menuItem.id]);
+        const variationOptions = await client.query(`SELECT o.id, o.variation_id, o.name, o.price_delta_cents, o.is_available FROM menu_item_variation_options o JOIN menu_item_variations v ON v.id=o.variation_id WHERE v.menu_item_id=$1`, [menuItem.id]);
+        const addOnGroups = await client.query(`SELECT id, name, min_selections, max_selections FROM menu_item_add_on_groups WHERE menu_item_id=$1`, [menuItem.id]);
+        const addOns = await client.query(`SELECT a.id, a.add_on_group_id, a.name, a.price_cents, a.is_available FROM menu_item_add_ons a JOIN menu_item_add_on_groups g ON g.id=a.add_on_group_id WHERE g.menu_item_id=$1`, [menuItem.id]);
         if (new Set(line.variationOptionIds).size !== line.variationOptionIds.length || new Set(line.addOnIds).size !== line.addOnIds.length) throw new OrderValidationError('A menu option can only be selected once');
 
         const selectedVariations = line.variationOptionIds.map((id) => variationOptions.rows.find((option) => option.id === id));
@@ -2356,16 +2735,19 @@ router.get('/owner/orders', auth, async (req, res, next) => {
     const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const orders = await pool.query(
-      `SELECT o.id, o.status, o.payment_method AS "paymentMethod", o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
+      `SELECT o.id, o.status, o.payment_method AS "paymentMethod", o.payment_status AS "paymentStatus", o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
               o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.delivery_address AS "deliveryAddress",
               o.created_at AS "createdAt", o.updated_at AS "updatedAt",
               customer.full_name AS "customerName", customer.phone AS "customerPhone",
               COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity, 'lineTotalCents', oi.line_total_cents) ORDER BY oi.created_at)
                         FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items
        FROM orders o
+       JOIN restaurants r ON r.id=o.restaurant_id
        JOIN users customer ON customer.id=o.user_id
        WHERE o.restaurant_id=$1
-         AND (o.payment_method <> 'STRIPE' OR o.payment_status = 'PAID')
+         AND o.payment_status <> 'UNPAID'
+         -- Owners only see customers' details for orders placed while they managed the restaurant.
+         AND o.created_at >= COALESCE(r.owner_assigned_at, r.created_at)
        ORDER BY CASE o.status WHEN 'PENDING' THEN 0 WHEN 'CONFIRMED' THEN 1 WHEN 'PREPARING' THEN 2 WHEN 'READY' THEN 3 ELSE 4 END, o.created_at DESC`,
       [restaurantId],
     );
@@ -2386,34 +2768,44 @@ router.patch('/owner/orders/:id', auth, async (req, res, next) => {
       PREPARE: { from: 'CONFIRMED', to: 'PREPARING' },
       READY: { from: 'PREPARING', to: 'READY' },
     }[body.action];
+    const orderId = z.string().uuid().parse(req.params.id);
     const order = await tx(async (client) => {
       const current = (
-        await client.query<{ id: string; user_id: string; status: string; payment_status: string }>(
-          'SELECT id, user_id, status, payment_status FROM orders WHERE id=$1 AND restaurant_id=$2 FOR UPDATE',
-          [req.params.id, restaurantId],
+        await client.query<{ id: string; user_id: string; status: string; payment_method: string; payment_status: string }>(
+          `SELECT o.id, o.user_id, o.status, o.payment_method, o.payment_status
+           FROM orders o JOIN restaurants r ON r.id=o.restaurant_id
+           WHERE o.id=$1 AND o.restaurant_id=$2 AND o.created_at >= COALESCE(r.owner_assigned_at, r.created_at)
+           FOR UPDATE OF o`,
+          [orderId, restaurantId],
         )
       ).rows[0];
       if (!current) return undefined;
       if (current.payment_status === 'UNPAID') throw new OrderValidationError('This order is still waiting for Stripe payment');
       if (current.status !== transition.from) throw new OrderValidationError(`This order cannot be marked ${transition.to.toLowerCase()} right now`);
+      // Rejecting a card order refunds the customer, and any redeemed loyalty reward is returned.
+      const refundsPayment = transition.to === 'CANCELLED' && current.payment_method === 'STRIPE' && current.payment_status === 'PAID';
       const updated = (
         await client.query(
-          `UPDATE orders SET status=$2, updated_at=now() WHERE id=$1
-           RETURNING id, status, updated_at AS "updatedAt"`,
-          [current.id, transition.to],
+          `UPDATE orders SET status=$2, payment_status=CASE WHEN $3 THEN 'REFUND_PENDING' ELSE payment_status END, updated_at=now()
+           WHERE id=$1
+           RETURNING id, status, payment_status AS "paymentStatus", updated_at AS "updatedAt"`,
+          [current.id, transition.to, refundsPayment],
         )
       ).rows[0];
+      if (transition.to === 'CANCELLED') await restoreLoyaltyRewardForOrder(client, current.id);
       await addOrderStatusEvent(client, current.id, transition.to, req.userId!, body.note);
       const notificationId = transition.to === 'CONFIRMED'
         ? await queueOrderNotification(client, current.id, 'ORDER_ACCEPTED', req.userId)
         : transition.to === 'CANCELLED'
           ? await queueOrderNotification(client, current.id, 'ORDER_CANCELLED', req.userId, body.note)
           : undefined;
-      return { ...updated, notificationId };
+      return { ...updated, notificationId, refundsPayment };
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
-    if (order.notificationId) void dispatchNotification(order.notificationId);
-    return res.json({ order });
+    const { notificationId, refundsPayment, ...publicOrder } = order;
+    if (notificationId) void dispatchNotification(notificationId);
+    if (refundsPayment) void refundStripeOrder(publicOrder.id);
+    return res.json({ order: publicOrder });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
     next(error);
@@ -2566,33 +2958,59 @@ router.post('/rider/verification/submit', auth, async (req, res, next) => {
   try {
     if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
     const body = riderVerificationSubmissionSchema.parse(req.body);
-    const submissionError = await tx(async (client) => {
-      await client.query('INSERT INTO rider_profiles(user_id) VALUES($1) ON CONFLICT (user_id) DO NOTHING', [req.userId]);
-      const profile = await lockRiderVerificationProfile(client, req.userId!);
-      if (!profile) return 'Rider verification profile not found';
-      const prerequisiteError = riderVerificationPrerequisiteError(profile);
-      if (prerequisiteError) return prerequisiteError;
-      for (const document of body.documents) {
+    // Identity documents are private files: only signed, short-lived links ever reach a browser.
+    const uploads = await StagedUploads.stage(
+      Object.fromEntries(body.documents.map((document, index) => [`document${index}`, document.documentUrl])),
+      'private',
+    );
+    let outcome: { error?: string; replaced: Array<string | null> };
+    try {
+      outcome = await tx(async (client) => {
+        await client.query('INSERT INTO rider_profiles(user_id) VALUES($1) ON CONFLICT (user_id) DO NOTHING', [req.userId]);
+        const profile = await lockRiderVerificationProfile(client, req.userId!);
+        if (!profile) return { error: 'Rider verification profile not found', replaced: [] };
+        if (profile.verificationStatus === 'SUSPENDED') return { error: riderSuspendedError, replaced: [] };
+        const prerequisiteError = riderVerificationPrerequisiteError(profile);
+        if (prerequisiteError) return { error: prerequisiteError, replaced: [] };
+        const replaced: Array<string | null> = [];
+        for (const [index, document] of body.documents.entries()) {
+          const documentRef = uploads.take(`document${index}`);
+          if (!documentRef) throw new OrderValidationError('Upload a PNG, JPEG, or WebP image');
+          const previous = (
+            await client.query<{ document_url: string }>(
+              'SELECT document_url FROM rider_verification_documents WHERE rider_user_id=$1 AND document_type=$2 FOR UPDATE',
+              [req.userId, document.documentType],
+            )
+          ).rows[0];
+          await client.query(
+            `INSERT INTO rider_verification_documents(rider_user_id, document_type, document_url, status, expires_at)
+             VALUES($1,$2,$3,'PENDING',$4)
+             ON CONFLICT (rider_user_id, document_type) DO UPDATE
+             SET document_url=EXCLUDED.document_url, status='PENDING', expires_at=EXCLUDED.expires_at,
+                 reviewed_by_user_id=NULL, reviewed_at=NULL, review_note=NULL, updated_at=now()`,
+            [req.userId, document.documentType, documentRef, document.expiresAt || null],
+          );
+          replaced.push(previous?.document_url ?? null);
+        }
         await client.query(
-          `INSERT INTO rider_verification_documents(rider_user_id, document_type, document_url, status, expires_at)
-           VALUES($1,$2,$3,'PENDING',$4)
-           ON CONFLICT (rider_user_id, document_type) DO UPDATE
-           SET document_url=EXCLUDED.document_url, status='PENDING', expires_at=EXCLUDED.expires_at,
-               reviewed_by_user_id=NULL, reviewed_at=NULL, review_note=NULL, updated_at=now()`,
-          [req.userId, document.documentType, document.documentUrl, document.expiresAt || null],
+          `UPDATE rider_profiles SET verification_status='PENDING', availability_status='OFFLINE',
+                                     verification_submitted_at=now(), verified_at=NULL, verified_by_user_id=NULL,
+                                     verification_note=NULL, updated_at=now() WHERE user_id=$1`,
+          [req.userId],
         );
-      }
-      await client.query(
-        `UPDATE rider_profiles SET verification_status='PENDING', availability_status='OFFLINE',
-                                   verification_submitted_at=now(), verified_at=NULL, verified_by_user_id=NULL,
-                                   verification_note=NULL, updated_at=now() WHERE user_id=$1`,
-        [req.userId],
-      );
-      return undefined;
-    });
-    if (submissionError) return res.status(409).json({ error: submissionError });
+        return { replaced };
+      });
+    } catch (error) {
+      await uploads.discard();
+      throw error;
+    }
+    // Removes the uploaded file when a check failed before it was used.
+    await uploads.settle();
+    if (outcome.error) return res.status(409).json({ error: outcome.error });
+    await deleteStoredFiles(outcome.replaced);
     return res.json({ profile: await riderProfile(req.userId!), message: 'Verification documents submitted for review.' });
   } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(400).json({ error: error.message });
     next(error);
   }
 });
@@ -2602,9 +3020,11 @@ router.delete('/rider/verification/documents/:documentId', auth, async (req, res
     if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
     const documentId = z.string().uuid().parse(req.params.documentId);
     const deleted = await tx(async (client) => {
+      const profile = await lockRiderVerificationProfile(client, req.userId!);
+      if (profile?.verificationStatus === 'SUSPENDED') return 'SUSPENDED' as const;
       const document = (
-        await client.query<{ id: string }>(
-          'DELETE FROM rider_verification_documents WHERE id=$1 AND rider_user_id=$2 RETURNING id',
+        await client.query<{ id: string; document_url: string }>(
+          'DELETE FROM rider_verification_documents WHERE id=$1 AND rider_user_id=$2 RETURNING id, document_url',
           [documentId, req.userId],
         )
       ).rows[0];
@@ -2612,7 +3032,9 @@ router.delete('/rider/verification/documents/:documentId', auth, async (req, res
       await resetRiderVerification(client, req.userId!, 'A verification document was removed. Submit the required documents again for a new review.');
       return document;
     });
+    if (deleted === 'SUSPENDED') return res.status(409).json({ error: riderSuspendedError });
     if (!deleted) return res.status(404).json({ error: 'Verification document not found' });
+    await deleteStoredFiles([deleted.document_url]);
     return res.json({ profile: await riderProfile(req.userId!), message: 'Document removed. Rider verification must be submitted again.' });
   } catch (error) {
     next(error);
@@ -2623,14 +3045,24 @@ router.post('/rider/verification/cancel', auth, async (req, res, next) => {
   try {
     if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
     const body = riderVerificationCancellationSchema.parse(req.body || {});
-    await tx(async (client) => {
-      await client.query('DELETE FROM rider_verification_documents WHERE rider_user_id=$1', [req.userId]);
+    const outcome = await tx(async (client) => {
+      await client.query('INSERT INTO rider_profiles(user_id) VALUES($1) ON CONFLICT (user_id) DO NOTHING', [req.userId]);
+      // A suspension is an operations decision. Resetting to DRAFT here would erase it.
+      const profile = await lockRiderVerificationProfile(client, req.userId!);
+      if (profile?.verificationStatus === 'SUSPENDED') return { suspended: true, removed: [] };
+      const removed = await client.query<{ document_url: string }>(
+        'DELETE FROM rider_verification_documents WHERE rider_user_id=$1 RETURNING document_url',
+        [req.userId],
+      );
       await resetRiderVerification(
         client,
         req.userId!,
         body.note || 'Verification was cancelled and its uploaded documents were cleared. Submit new documents to verify again.',
       );
+      return { suspended: false, removed: removed.rows.map((row) => row.document_url) };
     });
+    if (outcome.suspended) return res.status(409).json({ error: riderSuspendedError });
+    await deleteStoredFiles(outcome.removed);
     return res.json({ profile: await riderProfile(req.userId!), message: 'Verification cancelled. Submit new documents for approval.' });
   } catch (error) {
     next(error);
@@ -2651,7 +3083,18 @@ router.patch('/rider/availability', auth, async (req, res, next) => {
       const active = await pool.query("SELECT 1 FROM orders WHERE rider_user_id=$1 AND status='PICKED_UP' LIMIT 1", [req.userId]);
       if (active.rowCount) return res.status(409).json({ error: 'Complete your active delivery before going offline' });
     }
-    await pool.query('UPDATE rider_profiles SET availability_status=$2, updated_at=now() WHERE user_id=$1', [req.userId, status]);
+    // Re-check the conditions in the UPDATE itself: a suspension or a pickup can commit
+    // between the checks above and this write.
+    const updated = await pool.query(
+      `UPDATE rider_profiles SET availability_status=$2, updated_at=now()
+       WHERE user_id=$1
+         AND ($2 <> 'ONLINE' OR verification_status='APPROVED')
+         AND NOT EXISTS (SELECT 1 FROM orders WHERE rider_user_id=$1 AND status='PICKED_UP')`,
+      [req.userId, status],
+    );
+    if (!updated.rowCount) {
+      return res.status(409).json({ error: 'Your status changed while updating. Refresh the dashboard and try again.' });
+    }
     return res.json({ profile: await riderProfile(req.userId!) });
   } catch (error) {
     next(error);
@@ -2667,12 +3110,12 @@ router.post('/rider/location', auth, async (req, res, next) => {
       await client.query(
         `UPDATE rider_profiles SET current_latitude=$2, current_longitude=$3, current_location_accuracy_meters=$4,
                                    current_location_at=now(), updated_at=now() WHERE user_id=$1`,
-        [req.userId, body.latitude, body.longitude, body.accuracyMeters || null],
+        [req.userId, body.latitude, body.longitude, body.accuracyMeters ?? null],
       );
       await client.query(
         `INSERT INTO rider_location_history(rider_user_id, latitude, longitude, accuracy_meters, heading_degrees, speed_mps)
          VALUES($1,$2,$3,$4,$5,$6)`,
-        [req.userId, body.latitude, body.longitude, body.accuracyMeters || null, body.headingDegrees || null, body.speedMps || null],
+        [req.userId, body.latitude, body.longitude, body.accuracyMeters ?? null, body.headingDegrees ?? null, body.speedMps ?? null],
       );
     });
     return res.json({ profile: await riderProfile(req.userId!) });
@@ -2902,89 +3345,99 @@ router.post('/rider/orders/:id/deliver', auth, async (req, res, next) => {
   try {
     if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
     const body = deliveryCompletionSchema.parse(req.body);
-    const order = await tx(async (client) => {
-      const current = (
-        await client.query<{ id: string; user_id: string; total_cents: number; status: string }>(
-          "SELECT id, user_id, total_cents, status FROM orders WHERE id=$1 AND rider_user_id=$2 FOR UPDATE",
-          [req.params.id, req.userId],
-        )
-      ).rows[0];
-      if (!current) return undefined;
-      if (current.status !== 'PICKED_UP') throw new OrderValidationError('Only picked-up orders can be delivered');
-      if (body.location) {
+    // The proof photo is a private file, written before the transaction and removed again
+    // if the delivery cannot be recorded.
+    const uploads = await StagedUploads.stage({ proof: body.proofImageUrl }, 'private');
+    let order;
+    try {
+      order = await tx(async (client) => {
+        const current = (
+          await client.query<{ id: string; user_id: string; total_cents: number; status: string }>(
+            "SELECT id, user_id, total_cents, status FROM orders WHERE id=$1 AND rider_user_id=$2 FOR UPDATE",
+            [req.params.id, req.userId],
+          )
+        ).rows[0];
+        if (!current) return undefined;
+        if (current.status !== 'PICKED_UP') throw new OrderValidationError('Only picked-up orders can be delivered');
+        if (body.location) {
+          await client.query(
+            `UPDATE rider_profiles SET current_latitude=$2, current_longitude=$3, current_location_accuracy_meters=$4,
+                                       current_location_at=now(), updated_at=now() WHERE user_id=$1`,
+            [req.userId, body.location.latitude, body.location.longitude, body.location.accuracyMeters ?? null],
+          );
+          await client.query(
+            `INSERT INTO rider_location_history(rider_user_id, latitude, longitude, accuracy_meters, heading_degrees, speed_mps)
+             VALUES($1,$2,$3,$4,$5,$6)`,
+            [req.userId, body.location.latitude, body.location.longitude, body.location.accuracyMeters ?? null, body.location.headingDegrees ?? null, body.location.speedMps ?? null],
+          );
+        }
         await client.query(
-          `UPDATE rider_profiles SET current_latitude=$2, current_longitude=$3, current_location_accuracy_meters=$4,
-                                     current_location_at=now(), updated_at=now() WHERE user_id=$1`,
-          [req.userId, body.location.latitude, body.location.longitude, body.location.accuracyMeters || null],
+          `INSERT INTO delivery_proofs(order_id, rider_user_id, proof_url, recipient_name, note, latitude, longitude)
+           VALUES($1,$2,$3,$4,$5,$6,$7)`,
+          [current.id, req.userId, uploads.take('proof'), body.recipientName || null, body.note || null, body.location?.latitude ?? null, body.location?.longitude ?? null],
         );
+        const earningPolicy = await riderPayoutPolicy(client);
+        const baseCents = earningPolicy.baseCents;
+        const variableCents = Math.round(Number(current.total_cents) * earningPolicy.percentage / 100);
+        const earning = (
+          await client.query(
+            `INSERT INTO rider_earnings(order_id, rider_user_id, base_cents, variable_cents, gross_cents)
+             VALUES($1,$2,$3,$4,$5)
+             RETURNING id, gross_cents AS "grossCents", payout_status AS "payoutStatus", earned_at AS "earnedAt"`,
+            [current.id, req.userId, baseCents, variableCents, baseCents + variableCents],
+          )
+        ).rows[0];
+        const updated = (
+          await client.query(
+            `UPDATE orders SET status='DELIVERED', updated_at=now() WHERE id=$1
+             RETURNING id, status, updated_at AS "updatedAt"`,
+            [current.id],
+          )
+        ).rows[0];
         await client.query(
-          `INSERT INTO rider_location_history(rider_user_id, latitude, longitude, accuracy_meters, heading_degrees, speed_mps)
-           VALUES($1,$2,$3,$4,$5,$6)`,
-          [req.userId, body.location.latitude, body.location.longitude, body.location.accuracyMeters || null, body.location.headingDegrees || null, body.location.speedMps || null],
+          "UPDATE rider_profiles SET availability_status=CASE WHEN verification_status='APPROVED' THEN 'ONLINE' ELSE 'OFFLINE' END, updated_at=now() WHERE user_id=$1",
+          [req.userId],
         );
-      }
-      await client.query(
-        `INSERT INTO delivery_proofs(order_id, rider_user_id, proof_url, recipient_name, note, latitude, longitude)
-         VALUES($1,$2,$3,$4,$5,$6,$7)`,
-        [current.id, req.userId, body.proofImageUrl, body.recipientName || null, body.note || null, body.location?.latitude || null, body.location?.longitude || null],
-      );
-      const earningPolicy = await riderPayoutPolicy(client);
-      const baseCents = earningPolicy.baseCents;
-      const variableCents = Math.round(Number(current.total_cents) * earningPolicy.percentage / 100);
-      const earning = (
-        await client.query(
-          `INSERT INTO rider_earnings(order_id, rider_user_id, base_cents, variable_cents, gross_cents)
-           VALUES($1,$2,$3,$4,$5)
-           RETURNING id, gross_cents AS "grossCents", payout_status AS "payoutStatus", earned_at AS "earnedAt"`,
-          [current.id, req.userId, baseCents, variableCents, baseCents + variableCents],
-        )
-      ).rows[0];
-      const updated = (
-        await client.query(
-          `UPDATE orders SET status='DELIVERED', updated_at=now() WHERE id=$1
-           RETURNING id, status, updated_at AS "updatedAt"`,
-          [current.id],
-        )
-      ).rows[0];
-      await client.query(
-        "UPDATE rider_profiles SET availability_status=CASE WHEN verification_status='APPROVED' THEN 'ONLINE' ELSE 'OFFLINE' END, updated_at=now() WHERE user_id=$1",
-        [req.userId],
-      );
-      await addOrderStatusEvent(client, current.id, 'DELIVERED', req.userId!, 'Delivery proof recorded.');
-      const loyalty = (
-        await client.query<{ points: number }>(
-        `WITH earned AS (
-           INSERT INTO loyalty_ledger(user_id, points, reason, order_id)
-           VALUES($1, $2, 'ORDER_DELIVERED', $3)
-           ON CONFLICT DO NOTHING
-           RETURNING user_id, points
-         )
-         UPDATE users u SET loyalty_points=u.loyalty_points + earned.points, updated_at=now()
-         FROM earned WHERE u.id=earned.user_id
-         RETURNING u.loyalty_points AS points`,
-        [current.user_id, Math.floor(Number(current.total_cents) / 100), current.id],
-        )
-      ).rows[0];
-      const unlockedRewards = loyalty ? await ensureLoyaltyRewardCoupons(client, current.user_id) : [];
-      const notificationId = await queueOrderNotification(client, current.id, 'DELIVERED', req.userId);
-      const rewardNotificationId = unlockedRewards.length
-        ? await queueUserNotification(client, {
-            userId: current.user_id,
-            type: 'PROMOTION',
-            title: 'RM2 loyalty reward unlocked',
-            message: unlockedRewards.length === 1
-              ? `You reached ${unlockedRewards[0].thresholdPoints} loyalty points and unlocked an RM 2 coupon. Use ${unlockedRewards[0].code} at checkout from any restaurant.`
-              : `You reached ${unlockedRewards[unlockedRewards.length - 1].thresholdPoints} loyalty points and unlocked ${unlockedRewards.length} RM 2 coupons. Use them at checkout from any restaurant.`,
-            metadata: {
-              loyaltyReward: true,
-              codes: unlockedRewards.map((reward) => reward.code),
-              thresholdPoints: unlockedRewards.map((reward) => reward.thresholdPoints),
-              valueCents: loyaltyRewardValueCents,
-            },
-          })
-        : undefined;
-      return { ...updated, earning, notificationIds: [notificationId, rewardNotificationId].filter((id): id is string => Boolean(id)) };
-    });
+        await addOrderStatusEvent(client, current.id, 'DELIVERED', req.userId!, 'Delivery proof recorded.');
+        const loyalty = (
+          await client.query<{ points: number }>(
+          `WITH earned AS (
+             INSERT INTO loyalty_ledger(user_id, points, reason, order_id)
+             VALUES($1, $2, 'ORDER_DELIVERED', $3)
+             ON CONFLICT DO NOTHING
+             RETURNING user_id, points
+           )
+           UPDATE users u SET loyalty_points=u.loyalty_points + earned.points, updated_at=now()
+           FROM earned WHERE u.id=earned.user_id
+           RETURNING u.loyalty_points AS points`,
+          [current.user_id, Math.floor(Number(current.total_cents) / 100), current.id],
+          )
+        ).rows[0];
+        const unlockedRewards = loyalty ? await ensureLoyaltyRewardCoupons(client, current.user_id) : [];
+        const notificationId = await queueOrderNotification(client, current.id, 'DELIVERED', req.userId);
+        const rewardNotificationId = unlockedRewards.length
+          ? await queueUserNotification(client, {
+              userId: current.user_id,
+              type: 'PROMOTION',
+              title: 'RM2 loyalty reward unlocked',
+              message: unlockedRewards.length === 1
+                ? `You reached ${unlockedRewards[0].thresholdPoints} loyalty points and unlocked an RM 2 coupon. Use ${unlockedRewards[0].code} at checkout from any restaurant.`
+                : `You reached ${unlockedRewards[unlockedRewards.length - 1].thresholdPoints} loyalty points and unlocked ${unlockedRewards.length} RM 2 coupons. Use them at checkout from any restaurant.`,
+              metadata: {
+                loyaltyReward: true,
+                codes: unlockedRewards.map((reward) => reward.code),
+                thresholdPoints: unlockedRewards.map((reward) => reward.thresholdPoints),
+                valueCents: loyaltyRewardValueCents,
+              },
+            })
+          : undefined;
+        return { ...updated, earning, notificationIds: [notificationId, rewardNotificationId].filter((id): id is string => Boolean(id)) };
+      });
+    } catch (error) {
+      await uploads.discard();
+      throw error;
+    }
+    await uploads.settle();
     if (!order) return res.status(404).json({ error: 'Order not found' });
     for (const notificationId of order.notificationIds) void dispatchNotification(notificationId);
     return res.json({ order });
@@ -3180,7 +3633,13 @@ router.get('/admin/riders', auth, async (req, res, next) => {
        ORDER BY CASE rp.verification_status WHEN 'PENDING' THEN 0 WHEN 'DRAFT' THEN 1 ELSE 2 END,
                 rp.verification_submitted_at DESC NULLS LAST, u.created_at DESC`,
     );
-    return res.json({ riders: riders.rows });
+    // Document links are signed and expire, so they only work for the administrator who loaded this list.
+    return res.json({
+      riders: riders.rows.map((rider) => ({
+        ...rider,
+        documents: (rider.documents as Array<{ documentUrl: string | null }>).map((document) => ({ ...document, documentUrl: presentFileUrl(document.documentUrl) })),
+      })),
+    });
   } catch (error) {
     next(error);
   }
@@ -3269,8 +3728,8 @@ router.delete('/admin/riders/:userId/documents/:documentId', auth, async (req, r
     const documentId = z.string().uuid().parse(req.params.documentId);
     const deleted = await tx(async (client) => {
       const document = (
-        await client.query<{ id: string }>(
-          'DELETE FROM rider_verification_documents WHERE id=$1 AND rider_user_id=$2 RETURNING id',
+        await client.query<{ id: string; document_url: string }>(
+          'DELETE FROM rider_verification_documents WHERE id=$1 AND rider_user_id=$2 RETURNING id, document_url',
           [documentId, userId],
         )
       ).rows[0];
@@ -3279,6 +3738,7 @@ router.delete('/admin/riders/:userId/documents/:documentId', auth, async (req, r
       return document;
     });
     if (!deleted) return res.status(404).json({ error: 'Verification document not found' });
+    await deleteStoredFiles([deleted.document_url]);
     return res.json({ profile: await riderProfile(userId), message: 'Document removed. Rider verification must be completed again.' });
   } catch (error) {
     next(error);
@@ -3292,14 +3752,19 @@ router.post('/admin/riders/:userId/verification/cancel', auth, async (req, res, 
     const body = riderVerificationCancellationSchema.parse(req.body || {});
     const rider = await pool.query("SELECT 1 FROM users WHERE id=$1 AND role='RIDER'", [userId]);
     if (!rider.rowCount) return res.status(404).json({ error: 'Rider not found' });
-    await tx(async (client) => {
-      await client.query('DELETE FROM rider_verification_documents WHERE rider_user_id=$1', [userId]);
+    const removed = await tx(async (client) => {
+      const documents = await client.query<{ document_url: string }>(
+        'DELETE FROM rider_verification_documents WHERE rider_user_id=$1 RETURNING document_url',
+        [userId],
+      );
       await resetRiderVerification(
         client,
         userId,
         body.note || 'Operations cancelled this verification submission. The rider must upload new documents to verify again.',
       );
+      return documents.rows.map((row) => row.document_url);
     });
+    await deleteStoredFiles(removed);
     return res.json({ profile: await riderProfile(userId), message: 'Verification cancelled and uploaded documents cleared.' });
   } catch (error) {
     next(error);
@@ -3400,7 +3865,8 @@ router.get('/support-tickets/:id', auth, async (req, res, next) => {
     ).rows[0];
     if (!ticket) return res.status(404).json({ error: 'Support request not found' });
     const messages = await pool.query(
-      `SELECT m.id, m.author_user_id AS "authorUserId", m.body, m.created_at AS "createdAt",
+      `SELECT m.id, CASE WHEN m.author_user_id=t.customer_user_id THEN m.author_user_id ELSE NULL END AS "authorUserId",
+              m.body, m.created_at AS "createdAt",
               CASE WHEN m.author_user_id=t.customer_user_id THEN 'CUSTOMER' ELSE 'SUPPORT' END AS "authorType"
        FROM support_ticket_messages m JOIN support_tickets t ON t.id=m.ticket_id
        WHERE m.ticket_id=$1 AND m.is_internal=false ORDER BY m.created_at ASC`,
@@ -3536,10 +4002,14 @@ router.post('/admin/support-tickets/:id/messages', auth, async (req, res, next) 
     const message = await tx(async (client) => {
       const ticket = (await client.query('SELECT 1 FROM support_tickets WHERE id=$1 FOR UPDATE', [ticketId])).rows[0];
       if (!ticket) return undefined;
+      // Internal notes stay invisible to the customer: they must not move the case to
+      // IN_PROGRESS or change the "last staff reply" time the customer can see.
       await client.query(
-        `UPDATE support_tickets SET status=CASE WHEN status='OPEN' THEN 'IN_PROGRESS' ELSE status END,
-             assigned_authority_user_id=COALESCE(assigned_authority_user_id, $2),
-             last_staff_message_at=now(), updated_at=now() WHERE id=$1`,
+        body.internal
+          ? `UPDATE support_tickets SET assigned_authority_user_id=COALESCE(assigned_authority_user_id, $2) WHERE id=$1`
+          : `UPDATE support_tickets SET status=CASE WHEN status='OPEN' THEN 'IN_PROGRESS' ELSE status END,
+               assigned_authority_user_id=COALESCE(assigned_authority_user_id, $2),
+               last_staff_message_at=now(), updated_at=now() WHERE id=$1`,
         [ticketId, req.userId],
       );
       return (
@@ -3627,19 +4097,17 @@ router.get('/loyalty', auth, async (req, res, next) => {
       ).rows[0];
       if (!user) throw new OrderValidationError('Account not found');
       await ensureLoyaltyRewardCoupons(client, req.userId!);
-      const [ledger, rewards] = await Promise.all([
-        client.query(
-          'SELECT points, reason, order_id AS "orderId", created_at AS "createdAt" FROM loyalty_ledger WHERE user_id=$1 ORDER BY created_at DESC LIMIT 50',
-          [req.userId],
-        ),
-        client.query<LoyaltyRewardCoupon>(
-          `SELECT code, threshold_points AS "thresholdPoints", value_cents AS "valueCents", issued_at AS "issuedAt"
-           FROM loyalty_reward_coupons
-           WHERE user_id=$1 AND redeemed_at IS NULL
-           ORDER BY threshold_points, issued_at`,
-          [req.userId],
-        ),
-      ]);
+      const ledger = await client.query(
+        'SELECT points, reason, order_id AS "orderId", created_at AS "createdAt" FROM loyalty_ledger WHERE user_id=$1 ORDER BY created_at DESC LIMIT 50',
+        [req.userId],
+      );
+      const rewards = await client.query<LoyaltyRewardCoupon>(
+        `SELECT code, threshold_points AS "thresholdPoints", value_cents AS "valueCents", issued_at AS "issuedAt"
+         FROM loyalty_reward_coupons
+         WHERE user_id=$1 AND redeemed_at IS NULL
+         ORDER BY threshold_points, issued_at`,
+        [req.userId],
+      );
       return { points: user.points, ledger: ledger.rows, rewards: rewards.rows };
     });
     return res.json(loyalty);

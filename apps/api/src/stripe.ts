@@ -1,4 +1,5 @@
 import Stripe from 'stripe';
+import { publicAppUrl } from './config';
 
 const checkoutExpiryMinutes = Math.min(180, Math.max(30, Number(process.env.STRIPE_CHECKOUT_EXPIRES_MINUTES) || 30));
 
@@ -6,6 +7,10 @@ let stripeClient: Stripe | undefined;
 
 export function isStripeConfigured() {
   return Boolean(process.env.STRIPE_SECRET_KEY?.trim());
+}
+
+export function isStripeWebhookConfigured() {
+  return Boolean(process.env.STRIPE_WEBHOOK_SECRET?.trim());
 }
 
 export function stripePublishableKey() {
@@ -36,7 +41,7 @@ export async function createOrderCheckoutSession(input: {
 }) {
   const stripe = getStripe();
   if (!stripe) throw new StripeConfigError();
-  const appUrl = (process.env.APP_URL || 'http://localhost:5173').replace(/\/+$/, '');
+  const appUrl = publicAppUrl();
   const expiresAt = Math.floor(Date.now() / 1000) + checkoutExpiryMinutes * 60;
   const session = await stripe.checkout.sessions.create({
     mode: 'payment',
@@ -70,4 +75,54 @@ export function constructStripeWebhookEvent(rawBody: Buffer | string, signature:
   const secret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
   if (!stripe || !secret) throw new StripeConfigError('Stripe webhook signing secret is not configured.');
   return stripe.webhooks.constructEvent(rawBody, signature, secret);
+}
+
+/**
+ * Closes an open Checkout Session so the customer can no longer pay on it, and returns
+ * the session's latest state. A session that already completed cannot be expired, so the
+ * caller must check `payment_status` on the result. Returns undefined when Stripe is not
+ * configured or cannot be reached; callers then rely on the paid-after-cancel refund path.
+ */
+export async function expireCheckoutSession(sessionId: string) {
+  const stripe = getStripe();
+  if (!stripe) return undefined;
+  try {
+    return await stripe.checkout.sessions.expire(sessionId);
+  } catch {
+    try {
+      return await stripe.checkout.sessions.retrieve(sessionId);
+    } catch (error) {
+      console.error(JSON.stringify({ level: 'error', event: 'stripe_session_expire_failed', sessionId, error: error instanceof Error ? error.message : 'Unknown error' }));
+      return undefined;
+    }
+  }
+}
+
+function errorCode(error: unknown) {
+  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
+}
+
+/** Refunds the full Checkout payment for an order. Safe to retry: Stripe deduplicates by order. */
+export async function refundCheckoutPayment(input: { orderId: string; paymentIntentId: string | null; checkoutSessionId: string | null }) {
+  const stripe = getStripe();
+  if (!stripe) throw new StripeConfigError();
+  let paymentIntentId = input.paymentIntentId;
+  if (!paymentIntentId && input.checkoutSessionId) {
+    const session = await stripe.checkout.sessions.retrieve(input.checkoutSessionId);
+    paymentIntentId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null;
+  }
+  if (!paymentIntentId) throw new Error('No Stripe payment is linked to this order.');
+  try {
+    return await stripe.refunds.create(
+      { payment_intent: paymentIntentId, metadata: { orderId: input.orderId } },
+      { idempotencyKey: `mahbub-order-refund-${input.orderId}` },
+    );
+  } catch (error) {
+    // A refund made elsewhere (for example in the Stripe Dashboard) still settles the order.
+    if (errorCode(error) === 'charge_already_refunded') {
+      const existing = await stripe.refunds.list({ payment_intent: paymentIntentId, limit: 1 });
+      if (existing.data[0]) return existing.data[0];
+    }
+    throw error;
+  }
 }

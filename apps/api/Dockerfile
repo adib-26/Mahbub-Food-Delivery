@@ -1,16 +1,30 @@
+# Build from the repository root (see docker-compose.yml):
+#   docker build -f apps/api/Dockerfile .
+# Installing from the workspace lockfile with `npm ci` keeps image dependencies identical
+# to the versions that were tested.
 FROM node:22-alpine AS build
 WORKDIR /app
-COPY package*.json ./
-RUN npm install
-COPY tsconfig.json ./
-COPY src ./src
-RUN npm run build
-RUN mkdir -p /app/dist/db && cp /app/src/db/schema.sql /app/dist/db/schema.sql
+COPY package.json package-lock.json ./
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+RUN npm ci --workspace apps/api --include-workspace-root=false
+COPY apps/api/tsconfig.json apps/api/
+COPY apps/api/src apps/api/src
+RUN npm run build --workspace apps/api && cp apps/api/src/db/schema.sql apps/api/dist/db/schema.sql
+
 FROM node:22-alpine
-WORKDIR /app
 ENV NODE_ENV=production
-COPY package*.json ./
-RUN npm install --omit=dev
-COPY --from=build /app/dist ./dist
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+RUN npm ci --workspace apps/api --include-workspace-root=false --omit=dev && npm cache clean --force
+COPY --from=build /app/apps/api/dist apps/api/dist
+WORKDIR /app/apps/api
+# Uploaded images (STORAGE_DRIVER=local) are written here. docker-compose.yml mounts a
+# named volume at this path; a new volume inherits this ownership on first use.
+RUN mkdir -p uploads && chown node:node uploads
+# The API process itself runs as the unprivileged user from the base image.
+USER node
 EXPOSE 4000
 CMD ["node", "dist/server.js"]

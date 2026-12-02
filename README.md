@@ -13,7 +13,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 ### Customer
 
 - Registration and login with bcrypt password hashing
-- JWT access tokens (15 minutes) and rotating refresh tokens (30 days)
+- JWT access tokens (15 minutes) and rotating, single-use refresh tokens (30 days). The refresh token lives only in an `HttpOnly` cookie that page scripts cannot read; the access token is kept in memory, never in browser storage. Sessions survive reloads and stay in sync across tabs, and **Sign out** revokes the refresh token and signs out every open tab
 - One-time email verification (including resend) and forgot/reset-password flows
 - Multiple delivery addresses with a single default address
 - Restaurant favorites / wishlist
@@ -23,6 +23,8 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Notification center with unread tracking, order lifecycle alerts, channel preferences, email delivery, push permission, and live polling
 - Card payments use Stripe Checkout; Mahbub never collects or stores card details or payment tokens
 - Checkout supports cash on delivery or Stripe Checkout. Card details are entered on Stripe’s hosted page; unpaid Stripe orders stay hidden from the kitchen until payment succeeds
+- Paid card orders are refunded in full automatically when the restaurant rejects them or does not answer in time. A payment that completes after its order was cancelled is refunded too, and leaving Stripe through the cancel link closes the checkout page so it can no longer be paid
+- Cancelled orders (rejected, expired, or abandoned at Stripe) return any RM2 loyalty reward that was redeemed on them
 - Delivered orders support separate, one-time reviews for the restaurant and the rider, available from order history, restaurant menus, and delivery notifications; restaurant pages show anonymized customer feedback and rating summaries
 - Loyalty balance and ledger (1 point per RM 1 on delivered orders), with a personal one-use RM2 coupon unlocked for every 60-point milestone
 - Responsive React + Tailwind account shell
@@ -30,21 +32,21 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 ### Restaurant owner
 
 - Role-based registration and sign-in (`Customer`, `Restaurant owner`, or `Rider`) with the correct workspace opened for each account
-- Multi-restaurant owner workspace: choose a managed restaurant, claim an unassigned existing restaurant, or create a new one
+- Multi-restaurant owner workspace: choose a managed restaurant, claim an unassigned existing restaurant, or create a new one. After a claim, the owner sees only orders placed from that point, so earlier customers' details stay private
 - Restaurant profile management: logo and banner (JPG, PNG, or WebP), address, phone, description, and cuisine categories
 - Weekly business hours for every day, delivery radius, minimum order, and Open / Busy / Closed controls
 - Menu catalogue with categories, item pricing, image uploads, display order, availability, and preparation times
 - Configurable variation and add-on groups with choices, availability, selection limits, and price adjustments
 - Item-level percentage or fixed-amount discounts with start/end scheduling
-- Promotion alerts for customer accounts, with an owner-controlled “Notify customers” action for active offers
+- Promotion alerts for customer accounts, with an owner-controlled “Notify customers” action for active offers. Each menu item can broadcast its offer once per `PROMOTION_NOTIFY_COOLDOWN_HOURS` (24 by default), and customers who turn promotions off receive nothing
 - Kitchen order queue: accept or reject pending orders, then mark them preparing and ready for pickup
 
 ### Rider
 
 - Dedicated rider registration and a protected rider workspace
 - Standalone rider-authority verification queue at `/authority/riders` for administrator review
-- Removing a verification document or cancelling a submission resets the rider to `DRAFT`, forces them offline, and requires a new approval
-- Available-order list for meals marked ready by the restaurant
+- Removing a verification document or cancelling a submission resets the rider to `DRAFT`, forces them offline, and requires a new approval. A suspended rider cannot resubmit, cancel, or remove documents; only operations can lift a suspension
+- Available-order list for meals marked ready by the restaurant. It shows the delivery area only; the customer's name, phone, and street address appear once the rider accepts the pickup
 - Pickup assigns the rider to the order and moves it to `PICKED_UP` (one active delivery at a time)
 - Confirm delivery to mark the order `DELIVERED` and credit customer loyalty points
 
@@ -62,7 +64,9 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 │   │   └── src/
 │   │       ├── auth.ts     # JWT issuing/verification, password hashing
 │   │       ├── db/         # Pool, migrations, schema + seed data
+│   │       ├── files.ts    # Serves stored images (public and signed private links)
 │   │       ├── mailer.ts   # Nodemailer / Mailpit integration
+│   │       ├── storage.ts  # Image storage: local disk or S3-compatible bucket
 │   │       ├── stripe.ts   # Stripe Checkout sessions and webhook signatures
 │   │       ├── whatsapp.ts # Vonage WhatsApp sandbox sender
 │   │       ├── routes.ts   # REST endpoints
@@ -71,7 +75,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 │       └── src/
 │           ├── main.tsx    # Auth, customer shell, restaurant workspace, rider workspace
 │           ├── account.tsx # Customer account panels (addresses, orders, …)
-│           └── api.ts      # Fetch helper with bearer token
+│           └── api.ts      # Fetch helper: in-memory access token, cookie-based session renewal
 ├── docker-compose.yml
 ├── package.json             # npm workspaces root
 └── .env.example
@@ -134,13 +138,15 @@ docker compose run --rm api npm run db:migrate:prod
 
 `--build` rebuilds the API and web images so containers pick up your latest source.
 
+Both images build from the repository root and install dependencies with `npm ci` from `package-lock.json`, so containers run the same package versions as local development. The API container runs as the unprivileged `node` user, and the web image's Nginx sends long-lived cache headers for fingerprinted assets plus basic security headers.
+
 Stop the stack:
 
 ```bash
 docker compose down
 ```
 
-Wipe Postgres data as well (destructive):
+Wipe Postgres data and uploaded images as well (destructive):
 
 ```bash
 docker compose down -v
@@ -158,6 +164,16 @@ JWT_ACCESS_SECRET=replace-with-a-long-random-secret
 JWT_REFRESH_SECRET=replace-with-another-long-random-secret
 APP_URL=http://localhost:5173
 API_URL=http://localhost:4000
+AUTH_COOKIE_SECURE=
+AUTH_COOKIE_SAME_SITE=strict
+STORAGE_DRIVER=local
+STORAGE_LOCAL_DIR=uploads
+STORAGE_S3_BUCKET=
+STORAGE_S3_REGION=
+STORAGE_S3_ENDPOINT=
+STORAGE_S3_FORCE_PATH_STYLE=false
+STORAGE_S3_PREFIX=
+STORAGE_PUBLIC_BASE_URL=
 SMTP_HOST=localhost
 SMTP_PORT=1025
 SMTP_USER=
@@ -174,6 +190,7 @@ STRIPE_PUBLISHABLE_KEY=pk_test_your_publishable_key
 STRIPE_WEBHOOK_SECRET=whsec_your_webhook_secret
 STRIPE_CHECKOUT_EXPIRES_MINUTES=30
 STRIPE_CURRENCY=myr
+PROMOTION_NOTIFY_COOLDOWN_HOURS=24
 VITE_GOOGLE_MAPS_API_KEY=your-browser-restricted-google-maps-key
 VITE_GOOGLE_MAPS_MAP_ID=344249d71a3e2b5d34632aae
 GOOGLE_GEOCODING_API_KEY=your-server-geocoding-key
@@ -181,6 +198,10 @@ GOOGLE_GEOCODING_API_KEY=your-server-geocoding-key
 
 Notes:
 
+- **Sessions.** Sign-in sets the refresh token as an `HttpOnly`, `SameSite=Strict` cookie scoped to `/api/auth`, and returns only the 15-minute access token, which the web app keeps in memory. On a reload or when the access token expires, the app calls `POST /api/auth/refresh`; the browser sends the cookie and the API rotates it. Open tabs take turns renewing (Web Locks), so they never invalidate each other's cookie. The cookie is `Secure` when `NODE_ENV=production`; override with `AUTH_COOKIE_SECURE`. Host the web app and API on the same site (for example `app.example.com` and `api.example.com`); if they must live on unrelated domains, set `AUTH_COOKIE_SAME_SITE=none` (HTTPS only) and expect browsers that block third-party cookies to sign users out.
+- **Images.** Logos, banners, menu photos, rider documents, and delivery proofs are stored as files, not in the database. Rows hold a reference such as `upload:public/<uuid>.png`, and API responses turn it into a URL under `${API_URL}/files/...`, so `API_URL` must be the address browsers use to reach the API. Restaurant and menu images are public and cached for a year. Rider documents and delivery proofs are private: they are only reachable through signed links that expire after about an hour and are issued only to users allowed to see them. Replacing or deleting an image deletes its file.
+- **Storage drivers.** `STORAGE_DRIVER=local` (the default) writes to `STORAGE_LOCAL_DIR`, which is `apps/api/uploads` for `npm run dev` and the `api_uploads` volume in Docker Compose. For several API instances or hosts with temporary disks, use `STORAGE_DRIVER=s3` with `STORAGE_S3_BUCKET` and `STORAGE_S3_REGION` (plus `STORAGE_S3_ENDPOINT` and `STORAGE_S3_FORCE_PATH_STYLE=true` for MinIO or other S3-compatible services). Credentials come from the standard AWS variables or an IAM role, and the bucket can stay private because the API streams images to browsers. To serve public images straight from a CDN or public bucket, set `STORAGE_PUBLIC_BASE_URL` to the URL that maps to the bucket (including `STORAGE_S3_PREFIX`); private files still go through signed API links. The API refuses to start when the storage configuration is unusable.
+- **Older data.** `npm run db:migrate` moves images that earlier versions saved inline in the database into the configured storage. It is safe to re-run, and a value that is not a valid PNG, JPEG, or WebP image is left in place and logged.
 - For **local `npm run dev`**, `SMTP_HOST=localhost` and `DATABASE_URL=…@localhost:5432…` are correct because Mailpit and Postgres are published on the host.
 - The web Vite config reads the root `.env`, so add `VITE_GOOGLE_MAPS_API_KEY` and `VITE_GOOGLE_MAPS_MAP_ID` there for local development (or export them before starting Vite). Vite does not load arbitrary TOML files automatically.
 - For the **API container**, `docker-compose.yml` overrides `SMTP_HOST=mailpit` and `DATABASE_URL=…@db:5432…` so those services resolve on the Compose network.
@@ -188,6 +209,7 @@ Notes:
 - The customer **Account → Addresses** panel draws the map with `VITE_GOOGLE_MAPS_API_KEY` (Maps JavaScript API, Map ID `344249d71a3e2b5d34632aae`). Place search and reverse lookup go through the API using `GOOGLE_GEOCODING_API_KEY` so the Geocoding key stays off the browser. Restrict the map key to HTTP referrers and the geocoding key to the Geocoding API.
 - To enable WhatsApp alerts, set `VONAGE_API_KEY` and `VONAGE_API_SECRET` in `.env`. Messages go through the [Vonage Messages API sandbox](https://dashboard.nexmo.com/messages/sandbox) (`VONAGE_MESSAGES_API_URL` and `VONAGE_WHATSAPP_FROM=14157386102` by default). Allow-list your personal WhatsApp number on that sandbox page, then save the same number in **Account → Notifications** and turn on WhatsApp. Malaysian numbers without a country code use `VONAGE_DEFAULT_COUNTRY_CODE=60`. Sandbox text messages only work inside the 24-hour customer-care window after you message the sandbox number. Mailpit is still only for email.
 - To enable Stripe Checkout, set `STRIPE_SECRET_KEY` and `STRIPE_PUBLISHABLE_KEY` in local `.env` only. The secret key never goes to the browser. Choosing **Pay with Stripe** creates an unpaid order, then redirects to Stripe’s hosted page. After payment, the success URL calls `POST /api/orders/stripe/sync`, and `POST /api/webhooks/stripe` is the source of truth when a webhook secret is configured (`stripe listen --forward-to localhost:4000/api/webhooks/stripe`). Unpaid Stripe orders are hidden from the kitchen. Use `STRIPE_CURRENCY=myr` unless your Stripe account needs another test currency.
+- Refunds go through the Stripe Refunds API with one idempotency key per order, so retries never refund twice. An order shows `REFUND_PENDING` until Stripe accepts the refund and `REFUNDED` afterwards; failed attempts (for example while Stripe is unreachable) are retried every 15 minutes. The API logs a warning at startup when `STRIPE_SECRET_KEY` is set without `STRIPE_WEBHOOK_SECRET`, because without the webhook a payment is only recorded if the customer's browser returns to the success page.
 - Stripe and Vonage credentials stay in the local `.env` file, which is gitignored and is never committed. `.env.example` only has empty placeholders.
 
 ## Database schema
@@ -217,7 +239,10 @@ POST /api/auth/verify-email
 POST /api/auth/forgot-password
 POST /api/auth/reset-password
 POST /api/auth/refresh
+POST /api/auth/logout
 ```
+
+`POST /api/auth/login` sets the refresh token as an `HttpOnly` cookie and returns `{ user, accessToken }`. `POST /api/auth/refresh` reads that cookie, rotates it, and returns a new `accessToken`; each refresh token works once. `POST /api/auth/logout` revokes the cookie's refresh token and clears the cookie. Resetting a password revokes every refresh token for the account. Browser clients must send these requests with `credentials: 'include'`.
 
 Email links use `/verify-email?token=…` and `/reset-password?token=…`. The web app serves those client-side routes (including from the production Nginx image) so links opened from email work.
 
@@ -298,7 +323,7 @@ PUT    /api/owner/menu/items/:id
 DELETE /api/owner/menu/items/:id
 ```
 
-`GET /api/owner/restaurants` returns restaurants already managed by the owner plus unassigned restaurants available to claim. `POST /api/owner/restaurant` creates another restaurant; profile, menu, and order endpoints accept an optional `?restaurantId=` so each workspace is scoped to the selected restaurant. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, or `READY`. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are validated and stored as compact data URLs in this starter; for production on AWS, replace with presigned S3 / CloudFront uploads.
+`GET /api/owner/restaurants` returns restaurants already managed by the owner plus unassigned restaurants available to claim. `POST /api/owner/restaurant` creates another restaurant; profile, menu, and order endpoints accept an optional `?restaurantId=` so each workspace is scoped to the selected restaurant. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, or `READY`. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are uploaded as PNG, JPEG, or WebP (checked by file signature), saved to file storage, and returned as URLs. When saving a profile or item, send back the image URL the API returned to keep the current image, a new data URL to replace it, or `null` to remove it. URLs pointing at another restaurant's or item's file are rejected.
 
 ### Rider (bearer access token, `RIDER` role)
 
@@ -383,11 +408,12 @@ Before deploying:
 - Set strong, unique values for `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET`
 - Use a managed PostgreSQL instance rather than the bundled container
 - Configure a real SMTP provider in place of Mailpit
-- Place the web and API behind HTTPS
-- Configure Stripe Checkout (`STRIPE_SECRET_KEY`, webhook endpoint, and HTTPS success/cancel URLs). Do not collect raw card numbers in this service.
-- Configure `APP_URL` with every trusted web origin, set `TRUST_PROXY=true` only behind a trusted proxy, and use a shared API-gateway or Redis rate limit before running multiple API replicas.
+- Place the web and API behind HTTPS, on the same site (for example `app.example.com` and `api.example.com`) so the `SameSite=Strict` refresh cookie is sent. Leave `AUTH_COOKIE_SECURE` unset (secure by default in production)
+- Set `API_URL` to the public HTTPS address of the API; image links are built from it
+- Configure Stripe Checkout (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and the webhook endpoint, and HTTPS success/cancel URLs). Do not collect raw card numbers in this service.
+- Configure `APP_URL` with every trusted web origin (comma-separated; the first one is used for links in emails and Stripe redirects), set `TRUST_PROXY=true` only behind a trusted proxy, and use a shared API-gateway or Redis rate limit before running multiple API replicas.
 - Monitor `/health` for liveness and `/ready` for database readiness. The API emits JSON request logs and shuts down gracefully on `SIGTERM`/`SIGINT`.
-- Replace data-URL image storage with object storage (for example S3)
+- Use `STORAGE_DRIVER=s3` with a private bucket when running more than one API instance or on hosts with temporary disks; with `local`, back up the uploads volume alongside the database
 
 ## License
 

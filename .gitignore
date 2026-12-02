@@ -2,6 +2,10 @@ node_modules
 dist
 coverage
 .DS_Store
+# Images uploaded while developing (STORAGE_DRIVER=local).
+uploads/
+# Local audit notes, kept out of the repository.
+/AUDIT_NOTES.md
 
 # Local secrets. Copy .env.example → .env and fill values on this machine only.
 .env

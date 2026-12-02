@@ -16,4 +16,26 @@ export const pool = new Pool({
     : undefined,
 });
 pool.on('error', (error) => console.error(JSON.stringify({ level: 'error', event: 'database_pool_error', error: error.message })));
-export async function tx<T>(fn: (client: PoolClient) => Promise<T>) { const c = await pool.connect(); try { await c.query('BEGIN'); const value = await fn(c); await c.query('COMMIT'); return value; } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); } }
+export async function tx<T>(fn: (client: PoolClient) => Promise<T>) {
+  const client = await pool.connect();
+  // A truthy value passed to release() destroys the connection instead of returning a
+  // client with an aborted transaction to the pool.
+  let brokenConnection: Error | undefined;
+  try {
+    await client.query('BEGIN');
+    const value = await fn(client);
+    await client.query('COMMIT');
+    return value;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      brokenConnection = rollbackError instanceof Error ? rollbackError : new Error('ROLLBACK failed');
+      console.error(JSON.stringify({ level: 'error', event: 'transaction_rollback_failed', error: brokenConnection.message }));
+    }
+    // Always surface the original failure; it is what the route maps to a response.
+    throw error;
+  } finally {
+    client.release(brokenConnection);
+  }
+}

@@ -61,7 +61,11 @@ async function requestGeocode(params: URLSearchParams) {
     throw new GeocodeLookupError('Geocoding is not configured. Add GOOGLE_GEOCODING_API_KEY to the API environment.', 'misconfigured');
   }
   params.set('key', apiKey);
-  const response = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?${params.toString()}`);
+  const response = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?${params.toString()}`, {
+    signal: AbortSignal.timeout(8_000),
+  }).catch(() => {
+    throw new GeocodeLookupError('Google Geocoding API is temporarily unavailable. Try again in a moment.', 'unavailable');
+  });
   if (!response.ok) {
     throw new GeocodeLookupError('Google Geocoding API is temporarily unavailable. Try again in a moment.', 'unavailable');
   }
@@ -80,10 +84,11 @@ export async function geocodeAddress(query: string) {
     throw new GeocodeLookupError('Enter a place name first.', 'not-found');
   }
 
-  const attempts = [
+  // Try with a Malaysia hint first. Skip the second attempt when it would repeat the first.
+  const attempts = [...new Set([
     /malaysia/i.test(trimmed) ? trimmed : `${trimmed}, Malaysia`,
     trimmed,
-  ];
+  ])];
 
   let lastStatus = 'ZERO_RESULTS';
   for (const address of attempts) {
