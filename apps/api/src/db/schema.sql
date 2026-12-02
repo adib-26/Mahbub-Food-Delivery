@@ -179,6 +179,7 @@ CREATE INDEX IF NOT EXISTS orders_rider_status_idx ON orders(rider_user_id, stat
 -- Keeps the global dispatch queue fast as the number of delivered orders grows.
 CREATE INDEX IF NOT EXISTS orders_dispatch_ready_idx ON orders(updated_at ASC)
   WHERE status='READY' AND rider_user_id IS NULL;
+CREATE INDEX IF NOT EXISTS orders_created_at_idx ON orders(created_at DESC);
 -- Rider operations. These records deliberately keep operational status separate from
 -- authentication so an administrator can suspend or verify a rider without changing
 -- their account role.
@@ -358,6 +359,7 @@ CREATE TABLE IF NOT EXISTS order_status_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS order_status_events_order_idx ON order_status_events(order_id, created_at);
+CREATE INDEX IF NOT EXISTS order_status_events_status_time_idx ON order_status_events(order_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS loyalty_ledger_delivered_order_idx ON loyalty_ledger(order_id) WHERE reason='ORDER_DELIVERED';
 CREATE TABLE IF NOT EXISTS notification_preferences (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
