@@ -2,6 +2,13 @@ import { Router, type Request, type Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { type PoolClient } from 'pg';
+import {
+  analyticsRangeSchema,
+  formatAdminAnalyticsCsv,
+  formatOwnerAnalyticsCsv,
+  getAdminAnalytics,
+  getOwnerAnalytics,
+} from './analytics';
 import { auth, hashPassword, hashToken, issueTokens, randomToken, verifyPassword } from './auth';
 import { pool, tx } from './db';
 import { geocodeAddress, GeocodeLookupError, reverseGeocode } from './geocode';
@@ -2307,6 +2314,42 @@ router.post('/orders', auth, async (req, res, next) => {
   }
 });
 
+router.get('/owner/analytics', auth, async (req, res, next) => {
+  try {
+    await expireStalePendingOrders();
+    const query = z.object({
+      restaurantId: z.string().uuid().optional(),
+      range: analyticsRangeSchema,
+    }).parse(req.query);
+    const restaurantId = await ownedRestaurantId(req.userId!, query.restaurantId);
+    if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    const analytics = await getOwnerAnalytics(pool, restaurantId, query.range);
+    if (!analytics) return res.status(404).json({ error: 'Restaurant profile not found' });
+    return res.json(analytics);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/owner/analytics/export', auth, async (req, res, next) => {
+  try {
+    await expireStalePendingOrders();
+    const query = z.object({
+      restaurantId: z.string().uuid().optional(),
+      range: analyticsRangeSchema,
+    }).parse(req.query);
+    const restaurantId = await ownedRestaurantId(req.userId!, query.restaurantId);
+    if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    const analytics = await getOwnerAnalytics(pool, restaurantId, query.range);
+    if (!analytics) return res.status(404).json({ error: 'Restaurant profile not found' });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="mahbub-owner-analytics-${query.range}.csv"`);
+    return res.send(formatOwnerAnalyticsCsv(analytics));
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.get('/owner/orders', auth, async (req, res, next) => {
   try {
     await expireStalePendingOrders();
@@ -3258,6 +3301,32 @@ router.post('/admin/riders/:userId/verification/cancel', auth, async (req, res, 
       );
     });
     return res.json({ profile: await riderProfile(userId), message: 'Verification cancelled and uploaded documents cleared.' });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/admin/analytics', auth, async (req, res, next) => {
+  try {
+    if (!(await isAdmin(req.userId!))) return res.status(403).json({ error: 'Administrator access is required' });
+    await expireStalePendingOrders();
+    const { range } = z.object({ range: analyticsRangeSchema }).parse(req.query);
+    const analytics = await getAdminAnalytics(pool, range);
+    return res.json(analytics);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/admin/analytics/export', auth, async (req, res, next) => {
+  try {
+    if (!(await isAdmin(req.userId!))) return res.status(403).json({ error: 'Administrator access is required' });
+    await expireStalePendingOrders();
+    const { range } = z.object({ range: analyticsRangeSchema }).parse(req.query);
+    const analytics = await getAdminAnalytics(pool, range);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="mahbub-platform-analytics-${range}.csv"`);
+    return res.send(formatAdminAnalyticsCsv(analytics));
   } catch (error) {
     next(error);
   }

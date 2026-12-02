@@ -6,10 +6,13 @@ import {
   fillDailySeries,
   formatAdminAnalyticsCsv,
   formatOwnerAnalyticsCsv,
+  getAdminAnalytics,
+  getOwnerAnalytics,
   resolveAnalyticsWindow,
   toCsvCell,
   type AdminAnalytics,
   type OwnerAnalytics,
+  type Queryable,
 } from './analytics';
 
 describe('analyticsRangeSchema', () => {
@@ -166,5 +169,169 @@ describe('CSV serialization and formula-injection defense', () => {
     const adminCsv = formatAdminAnalyticsCsv(adminPayload);
     expect(adminCsv).toContain('2026-12-02,120.00,8,18.00');
     expect(adminCsv).toContain('Mahbub Bistro,Kuala Lumpur,8,7,87.5%,120.00,4.9');
+  });
+});
+
+describe('getOwnerAnalytics', () => {
+  it('returns null when the restaurant does not exist', async () => {
+    const db: Queryable = {
+      async query() {
+        return { rows: [] };
+      },
+    };
+    const result = await getOwnerAnalytics(db, '11111111-1111-4111-8111-111111111111', '7d');
+    expect(result).toBeNull();
+  });
+
+  it('normalizes all 7 order statuses, both payment methods, deltas, and zero-filled daily buckets', async () => {
+    const responses: Array<Record<string, unknown>[]> = [
+      [{ id: '11111111-1111-4111-8111-111111111111', name: 'Mahbub Bistro', city: 'Kuala Lumpur', status: 'OPEN' }],
+      [{
+        cur_gross_cents: 6000, prev_gross_cents: 3000,
+        cur_delivered_cents: 4000, prev_delivered_cents: 3000,
+        cur_eligible: 3, prev_eligible: 2,
+        cur_non_cancelled: 2, prev_non_cancelled: 2,
+        cur_delivered: 2, prev_delivered: 2,
+        cur_cancelled: 1, prev_cancelled: 0,
+        cur_discount_cents: 500, prev_discount_cents: 250,
+      }],
+      [{ cur_avg_prep_mins: 12.4, prev_avg_prep_mins: 15.5 }],
+      [{ average_rating: 4.7, review_count: 11 }],
+      [{ bucket: '2026-12-02', revenue_cents: 6000, delivered_revenue_cents: 4000, order_count: 3, cancelled_count: 1 }],
+      [{ status: 'DELIVERED', count: 2 }, { status: 'CANCELLED', count: 1 }],
+      [{ method: 'STRIPE', order_count: 2, revenue_cents: 6000 }],
+      [{ menu_item_id: 'm1', item_name: 'Nasi Lemak', quantity_sold: 4, revenue_cents: 4800 }],
+      [{ orders_with_coupon: 1, total_discount_cents: 500 }],
+      [{ code: 'MAHBUB10', uses: 1, discount_cents: 500 }],
+    ];
+    let index = 0;
+    const seenParams: Array<unknown[] | undefined> = [];
+    const db: Queryable = {
+      async query<T extends Record<string, unknown>>(_text: string, values?: unknown[]) {
+        seenParams.push(values);
+        return { rows: (responses[index++] || []) as T[] };
+      },
+    };
+
+    const result = await getOwnerAnalytics(
+      db,
+      '11111111-1111-4111-8111-111111111111',
+      '7d',
+      new Date('2026-12-02T12:00:00.000Z'),
+    );
+
+    expect(result).not.toBeNull();
+    expect(seenParams[0]).toEqual(['11111111-1111-4111-8111-111111111111']);
+    expect(result!.kpis.grossRevenueCents).toEqual({ value: 6000, previous: 3000, deltaPercent: 100 });
+    expect(result!.kpis.averageOrderValueCents).toEqual({ value: 3000, previous: 1500, deltaPercent: 100 });
+    expect(result!.kpis.completionRatePercent).toEqual({ value: 66.7, previous: 100, deltaPercent: -33.3 });
+    expect(result!.kpis.cancellationRatePercent).toEqual({ value: 33.3, previous: 0, deltaPercent: null });
+    expect(result!.kpis.avgPrepMinutes).toEqual({ value: 12.4, previous: 15.5, deltaPercent: -20 });
+    expect(result!.reviews).toEqual({ averageRating: 4.7, reviewCount: 11 });
+    expect(result!.series).toHaveLength(7);
+    expect(result!.series[0]).toEqual({ bucket: '2026-11-26', revenueCents: 0, deliveredRevenueCents: 0, orderCount: 0, cancelledCount: 0 });
+    expect(result!.series[6]).toEqual({ bucket: '2026-12-02', revenueCents: 6000, deliveredRevenueCents: 4000, orderCount: 3, cancelledCount: 1 });
+    expect(result!.statusFunnel).toHaveLength(7);
+    expect(result!.statusFunnel.find((s) => s.status === 'PENDING')?.count).toBe(0);
+    expect(result!.statusFunnel.find((s) => s.status === 'DELIVERED')?.count).toBe(2);
+    expect(result!.paymentBreakdown).toEqual([
+      { method: 'STRIPE', orderCount: 2, revenueCents: 6000 },
+      { method: 'CASH', orderCount: 0, revenueCents: 0 },
+    ]);
+    expect(result!.topItems).toEqual([{ menuItemId: 'm1', itemName: 'Nasi Lemak', quantitySold: 4, revenueCents: 4800 }]);
+    expect(result!.couponImpact).toEqual({
+      ordersWithCoupon: 1,
+      totalDiscountCents: 500,
+      topCoupons: [{ code: 'MAHBUB10', uses: 1, discountCents: 500 }],
+    });
+  });
+
+  it('keeps comparison deltas null for the all-time range', async () => {
+    const responses: Array<Record<string, unknown>[]> = [
+      [{ id: '11111111-1111-4111-8111-111111111111', name: 'Mahbub Bistro', city: 'Kuala Lumpur', status: 'OPEN' }],
+      [{
+        cur_gross_cents: 9000, prev_gross_cents: 0,
+        cur_delivered_cents: 9000, prev_delivered_cents: 0,
+        cur_eligible: 3, prev_eligible: 0,
+        cur_non_cancelled: 3, prev_non_cancelled: 0,
+        cur_delivered: 3, prev_delivered: 0,
+        cur_cancelled: 0, prev_cancelled: 0,
+        cur_discount_cents: 0, prev_discount_cents: 0,
+      }],
+      [{ cur_avg_prep_mins: null, prev_avg_prep_mins: null }],
+      [{ average_rating: null, review_count: 0 }],
+      [{ bucket: '2026-10-01', revenue_cents: 9000, delivered_revenue_cents: 9000, order_count: 3, cancelled_count: 0 }],
+      [],
+      [],
+      [],
+      [{ orders_with_coupon: 0, total_discount_cents: 0 }],
+      [],
+    ];
+    let index = 0;
+    const db: Queryable = {
+      async query<T extends Record<string, unknown>>() {
+        return { rows: (responses[index++] || []) as T[] };
+      },
+    };
+
+    const result = await getOwnerAnalytics(db, '11111111-1111-4111-8111-111111111111', 'all');
+    expect(result!.kpis.grossRevenueCents).toEqual({ value: 9000, previous: null, deltaPercent: null });
+    expect(result!.series).toEqual([
+      { bucket: '2026-10-01', revenueCents: 9000, deliveredRevenueCents: 9000, orderCount: 3, cancelledCount: 0 },
+    ]);
+  });
+});
+
+describe('getAdminAnalytics', () => {
+  it('aggregates platform KPIs, rider ops, payouts, and support health with full status coverage', async () => {
+    const responses: Array<Record<string, unknown>[]> = [
+      [{
+        cur_gmv_cents: 25000, prev_gmv_cents: 20000,
+        cur_delivered_cents: 22000, prev_delivered_cents: 18000,
+        cur_eligible: 10, prev_eligible: 8,
+        cur_non_cancelled: 9, prev_non_cancelled: 8,
+        cur_delivered: 8, prev_delivered: 7,
+        cur_cancelled: 1, prev_cancelled: 0,
+        cur_active_restaurants: 3, prev_active_restaurants: 2,
+        unpaid_abandoned: 2,
+      }],
+      [{ cur_avg_delivery_mins: 19.5, prev_avg_delivery_mins: 22.0 }],
+      [{ bucket: '2026-12-02', gmv_cents: 25000, order_count: 10, rider_earnings_cents: 3200 }],
+      [{ status: 'DELIVERED', count: 8 }, { status: 'PREPARING', count: 1 }, { status: 'CANCELLED', count: 1 }],
+      [{ method: 'CASH', order_count: 4, revenue_cents: 9000 }, { method: 'STRIPE', order_count: 5, revenue_cents: 16000 }],
+      [{
+        restaurant_id: '11111111-1111-4111-8111-111111111111',
+        restaurant_name: 'Mahbub Bistro',
+        city: 'Kuala Lumpur',
+        order_count: 6,
+        delivered_count: 5,
+        gmv_cents: 15000,
+        average_rating: 4.9,
+      }],
+      [{ verification_status: 'PENDING', count: 2 }, { verification_status: 'APPROVED', count: 5 }],
+      [{ availability_status: 'ONLINE', count: 3 }, { availability_status: 'ON_DELIVERY', count: 1 }],
+      [{ pending_cents: 1200, approved_cents: 800, paid_cents: 4500, void_cents: 0 }],
+      [{ status: 'OPEN', count: 3 }, { status: 'RESOLVED', count: 5 }],
+      [{ avg_resolution_hours: 2.4 }],
+    ];
+    let index = 0;
+    const db: Queryable = {
+      async query<T extends Record<string, unknown>>() {
+        return { rows: (responses[index++] || []) as T[] };
+      },
+    };
+
+    const result = await getAdminAnalytics(db, '7d', new Date('2026-12-02T12:00:00.000Z'));
+
+    expect(result.kpis.gmvCents).toEqual({ value: 25000, previous: 20000, deltaPercent: 25 });
+    expect(result.kpis.unpaidStripeAbandoned).toBe(2);
+    expect(result.kpis.avgDeliveryMinutes).toEqual({ value: 19.5, previous: 22, deltaPercent: -11.4 });
+    expect(result.series).toHaveLength(7);
+    expect(result.restaurantLeaderboard[0].completionRatePercent).toBe(83.3);
+    expect(result.riderOps.verificationCounts).toEqual({ DRAFT: 0, PENDING: 2, APPROVED: 5, REJECTED: 0, SUSPENDED: 0 });
+    expect(result.riderOps.availabilityCounts).toEqual({ OFFLINE: 0, ONLINE: 3, ON_DELIVERY: 1 });
+    expect(result.riderOps.payoutLiabilityCents).toEqual({ pendingCents: 1200, approvedCents: 800, paidCents: 4500, voidCents: 0 });
+    expect(result.supportHealth.statusCounts).toEqual({ OPEN: 3, IN_PROGRESS: 0, RESOLVED: 5, CLOSED: 0 });
+    expect(result.supportHealth.avgResolutionHours).toBe(2.4);
   });
 });
