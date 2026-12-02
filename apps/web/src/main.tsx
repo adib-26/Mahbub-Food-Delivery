@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
+import { StrictMode, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   AddressesPanel,
@@ -9,6 +9,7 @@ import {
   RestaurantMenuPanel,
   ReviewsPanel,
 } from './account';
+import { AuthorityAnalyticsPanel, OwnerAnalyticsPanel } from './analytics';
 import { api } from './api';
 import { NotificationsPanel } from './notifications';
 import { AuthoritySupportPanel, CustomerSupportPanel } from './support';
@@ -995,13 +996,44 @@ function AuthorityDocumentCard({
   </div>;
 }
 
+type AuthorityTab = 'analytics' | 'verification' | 'payouts' | 'support';
+
+const AUTHORITY_TABS: Array<{ id: AuthorityTab; label: string }> = [
+  { id: 'analytics', label: 'Analytics' },
+  { id: 'verification', label: 'Rider verification' },
+  { id: 'payouts', label: 'Rider payouts' },
+  { id: 'support', label: 'Support desk' },
+];
+
 function RiderAuthorityPage({ user, onNavigate, onSignOut }: { user: CustomerUser; onNavigate: (path: string) => void; onSignOut: () => void }) {
+  const [activeTab, setActiveTab] = useState<AuthorityTab>('analytics');
+  const tabRefs = useRef<Record<AuthorityTab, HTMLButtonElement | null>>({
+    analytics: null,
+    verification: null,
+    payouts: null,
+    support: null,
+  });
   const [riders, setRiders] = useState<AdminRider[] | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busyId, setBusyId] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [preview, setPreview] = useState<{ riderName: string; document: AdminRiderDocument } | null>(null);
+
+  function handleTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, current: AuthorityTab) {
+    const idx = AUTHORITY_TABS.findIndex((tab) => tab.id === current);
+    let nextIdx = idx;
+    if (event.key === 'ArrowRight') nextIdx = (idx + 1) % AUTHORITY_TABS.length;
+    else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + AUTHORITY_TABS.length) % AUTHORITY_TABS.length;
+    else if (event.key === 'Home') nextIdx = 0;
+    else if (event.key === 'End') nextIdx = AUTHORITY_TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const nextTab = AUTHORITY_TABS[nextIdx].id;
+    const target = tabRefs.current[nextTab];
+    target?.focus();
+    target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
 
   async function load() {
     const response = await api<{ riders: AdminRider[] }>('/admin/riders');
@@ -1077,13 +1109,70 @@ function RiderAuthorityPage({ user, onNavigate, onSignOut }: { user: CustomerUse
     }
   }
 
+  const pendingRiderCount = (riders || []).filter((rider) => rider.verificationStatus === 'PENDING').length;
+
   return <div className="min-h-screen bg-[#f6f7f4] text-ink">
-    <header className="border-b border-slate-200 bg-white"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4 sm:px-8"><Brand /><div className="flex items-center gap-3"><button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold hover:bg-sage" onClick={() => onNavigate('/')}>Customer workspace</button><button type="button" className="rounded-full bg-sage px-4 py-2 text-sm font-bold text-brand" onClick={() => onNavigate('/authority/riders')}>Rider authority</button><span className="hidden text-sm text-slate-500 sm:block">{user.fullName}</span><button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold hover:bg-sage" onClick={onSignOut}>Sign out</button></div></div></header>
-    <main className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-10"><div className="flex flex-wrap items-end justify-between gap-4"><div><p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Operations control</p><h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Rider verification queue</h1><p className="mt-2 max-w-2xl text-slate-500">Approve verified riders before they can switch online. The queue includes vehicle information and the submitted document evidence.</p></div><button type="button" disabled={isRefreshing || Boolean(busyId)} className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-ink shadow-sm hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void refreshQueue()}>{isRefreshing ? 'Refreshing…' : 'Refresh queue'}</button></div>{error && <p className="mt-5 rounded-2xl bg-red-50 p-4 text-sm text-red-700">{error}</p>}{notice && <p className="mt-5 rounded-2xl bg-emerald-50 p-4 text-sm text-emerald-800">{notice}</p>}
-      {!riders ? <p className="mt-8 text-slate-500">Loading verification queue…</p> : riders.length === 0 ? <p className="mt-8 rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-slate-500">No rider accounts have been registered.</p> : <div className="mt-8 grid gap-5 xl:grid-cols-2">{riders.map((rider) => <article key={rider.id} className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-xl font-black">{rider.fullName}</h2><p className="mt-1 text-sm text-slate-500">{rider.email}{rider.phone ? ` · ${rider.phone}` : ''}</p></div><span className={`rounded-full px-3 py-1 text-xs font-black ${riderStatusStyle(rider.verificationStatus)}`}>{riderStatusLabel(rider.verificationStatus)}</span></div><div className="mt-4 rounded-xl bg-slate-50 p-4 text-sm"><p><span className="font-bold">Vehicle:</span> {rider.activeVehicle ? `${riderStatusLabel(rider.activeVehicle.vehicleType)}${rider.activeVehicle.plateNumber ? ` · ${rider.activeVehicle.plateNumber}` : ''}${rider.activeVehicle.make ? ` · ${rider.activeVehicle.make} ${rider.activeVehicle.model || ''}` : ''}` : 'No active vehicle'}</p><p className="mt-1"><span className="font-bold">Availability:</span> {riderStatusLabel(rider.availabilityStatus)}</p>{rider.verificationSubmittedAt && <p className="mt-1"><span className="font-bold">Submitted:</span> {new Date(rider.verificationSubmittedAt).toLocaleString('en-MY')}</p>}</div><section className="mt-5" aria-label={`${rider.fullName} verification documents`}><div className="mb-3 flex items-center justify-between gap-3"><h3 className="text-sm font-black text-ink">Submitted documents</h3><span className="text-xs text-slate-500">Select a document to review it in full.</span></div><div className="grid grid-cols-1 gap-3 sm:grid-cols-2">{rider.documents.length === 0 ? <p className="col-span-full rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-sm text-slate-500">No documents submitted.</p> : rider.documents.map((document) => <AuthorityDocumentCard key={document.id} document={document} disabled={Boolean(busyId)} deleting={busyId === `${rider.id}-${document.id}-delete`} onPreview={() => setPreview({ riderName: rider.fullName, document })} onDelete={() => void removeDocument(rider, document)} />)}</div></section><div className="mt-5 flex flex-wrap gap-3"><button type="button" disabled={Boolean(busyId)} className="rounded-xl bg-brand px-4 py-3 text-sm font-bold text-white disabled:opacity-60" onClick={() => void review(rider, 'APPROVED')}>{busyId === `${rider.id}-APPROVED` ? 'Approving…' : 'Approve rider'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-red-200 px-4 py-3 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-60" onClick={() => void review(rider, 'REJECTED')}>{busyId === `${rider.id}-REJECTED` ? 'Rejecting…' : 'Reject'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60" onClick={() => void review(rider, 'SUSPENDED')}>{busyId === `${rider.id}-SUSPENDED` ? 'Suspending…' : 'Suspend'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-amber-200 px-4 py-3 text-sm font-bold text-amber-800 hover:bg-amber-50 disabled:opacity-60" onClick={() => void cancelVerification(rider)}>{busyId === `${rider.id}-cancel` ? 'Cancelling…' : 'Cancel submission'}</button></div></article>)}</div>}
-    </main>
-    <AuthorityRiderPayoutPanel />
-    <AuthoritySupportPanel />
+    <header className="border-b border-slate-200 bg-white"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4 sm:px-8"><Brand /><div className="flex items-center gap-3"><button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold hover:bg-sage" onClick={() => onNavigate('/')}>Customer workspace</button><button type="button" className="rounded-full bg-sage px-4 py-2 text-sm font-bold text-brand" onClick={() => onNavigate('/authority/riders')}>Operations authority</button><span className="hidden text-sm text-slate-500 sm:block">{user.fullName}</span><button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold hover:bg-sage" onClick={onSignOut}>Sign out</button></div></div></header>
+    <div className="mx-auto max-w-7xl px-5 pt-6 sm:px-8">
+      <div
+        role="tablist"
+        aria-label="Authority workspace sections"
+        className="workspace-tablist w-full gap-1 rounded-2xl bg-white p-1.5 shadow-sm ring-1 ring-slate-200 sm:w-fit"
+      >
+        {AUTHORITY_TABS.map((tab) => {
+          const selected = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              ref={(node) => { tabRefs.current[tab.id] = node; }}
+              id={`authority-tab-${tab.id}`}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              tabIndex={selected ? 0 : -1}
+              onKeyDown={(event) => handleTabKeyDown(event, tab.id)}
+              onClick={() => setActiveTab(tab.id)}
+              className={`workspace-tab inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold transition ${
+                selected ? 'bg-brand text-white shadow-sm' : 'text-slate-600 hover:text-ink'
+              }`}
+            >
+              <span>{tab.label}</span>
+              {tab.id === 'verification' && pendingRiderCount > 0 && (
+                <span className={`rounded-full px-2 py-0.5 text-[11px] font-black tabular-nums ${selected ? 'bg-white/20 text-white' : 'bg-amber-100 text-amber-800'}`}>
+                  {pendingRiderCount}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+
+    {activeTab === 'analytics' && (
+      <main role="tabpanel" aria-labelledby="authority-tab-analytics" className="mx-auto max-w-7xl px-5 py-6 sm:px-8 sm:py-8">
+        <AuthorityAnalyticsPanel />
+      </main>
+    )}
+
+    {activeTab === 'verification' && (
+      <main role="tabpanel" aria-labelledby="authority-tab-verification" className="mx-auto max-w-7xl px-5 py-6 sm:px-8 sm:py-8">
+        <div className="flex flex-wrap items-end justify-between gap-4"><div><p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Operations control</p><h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Rider verification queue</h1><p className="mt-2 max-w-2xl text-slate-500">Approve verified riders before they can switch online. The queue includes vehicle information and the submitted document evidence.</p></div><button type="button" disabled={isRefreshing || Boolean(busyId)} className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-ink shadow-sm hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void refreshQueue()}>{isRefreshing ? 'Refreshing…' : 'Refresh queue'}</button></div>{error && <p className="mt-5 rounded-2xl bg-red-50 p-4 text-sm text-red-700">{error}</p>}{notice && <p className="mt-5 rounded-2xl bg-emerald-50 p-4 text-sm text-emerald-800">{notice}</p>}
+        {!riders ? <p className="mt-8 text-slate-500">Loading verification queue…</p> : riders.length === 0 ? <p className="mt-8 rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-slate-500">No rider accounts have been registered.</p> : <div className="mt-8 grid gap-5 xl:grid-cols-2">{riders.map((rider) => <article key={rider.id} className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-slate-200"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-xl font-black">{rider.fullName}</h2><p className="mt-1 text-sm text-slate-500">{rider.email}{rider.phone ? ` · ${rider.phone}` : ''}</p></div><span className={`rounded-full px-3 py-1 text-xs font-black ${riderStatusStyle(rider.verificationStatus)}`}>{riderStatusLabel(rider.verificationStatus)}</span></div><div className="mt-4 rounded-xl bg-slate-50 p-4 text-sm"><p><span className="font-bold">Vehicle:</span> {rider.activeVehicle ? `${riderStatusLabel(rider.activeVehicle.vehicleType)}${rider.activeVehicle.plateNumber ? ` · ${rider.activeVehicle.plateNumber}` : ''}${rider.activeVehicle.make ? ` · ${rider.activeVehicle.make} ${rider.activeVehicle.model || ''}` : ''}` : 'No active vehicle'}</p><p className="mt-1"><span className="font-bold">Availability:</span> {riderStatusLabel(rider.availabilityStatus)}</p>{rider.verificationSubmittedAt && <p className="mt-1"><span className="font-bold">Submitted:</span> {new Date(rider.verificationSubmittedAt).toLocaleString('en-MY')}</p>}</div><section className="mt-5" aria-label={`${rider.fullName} verification documents`}><div className="mb-3 flex items-center justify-between gap-3"><h3 className="text-sm font-black text-ink">Submitted documents</h3><span className="text-xs text-slate-500">Select a document to review it in full.</span></div><div className="grid grid-cols-1 gap-3 sm:grid-cols-2">{rider.documents.length === 0 ? <p className="col-span-full rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-sm text-slate-500">No documents submitted.</p> : rider.documents.map((document) => <AuthorityDocumentCard key={document.id} document={document} disabled={Boolean(busyId)} deleting={busyId === `${rider.id}-${document.id}-delete`} onPreview={() => setPreview({ riderName: rider.fullName, document })} onDelete={() => void removeDocument(rider, document)} />)}</div></section><div className="mt-5 flex flex-wrap gap-3"><button type="button" disabled={Boolean(busyId)} className="rounded-xl bg-brand px-4 py-3 text-sm font-bold text-white disabled:opacity-60" onClick={() => void review(rider, 'APPROVED')}>{busyId === `${rider.id}-APPROVED` ? 'Approving…' : 'Approve rider'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-red-200 px-4 py-3 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-60" onClick={() => void review(rider, 'REJECTED')}>{busyId === `${rider.id}-REJECTED` ? 'Rejecting…' : 'Reject'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60" onClick={() => void review(rider, 'SUSPENDED')}>{busyId === `${rider.id}-SUSPENDED` ? 'Suspending…' : 'Suspend'}</button><button type="button" disabled={Boolean(busyId)} className="rounded-xl border border-amber-200 px-4 py-3 text-sm font-bold text-amber-800 hover:bg-amber-50 disabled:opacity-60" onClick={() => void cancelVerification(rider)}>{busyId === `${rider.id}-cancel` ? 'Cancelling…' : 'Cancel submission'}</button></div></article>)}</div>}
+      </main>
+    )}
+
+    {activeTab === 'payouts' && (
+      <div role="tabpanel" aria-labelledby="authority-tab-payouts">
+        <AuthorityRiderPayoutPanel />
+      </div>
+    )}
+
+    {activeTab === 'support' && (
+      <div role="tabpanel" aria-labelledby="authority-tab-support">
+        <AuthoritySupportPanel />
+      </div>
+    )}
+
     {preview && <Modal title={riderStatusLabel(preview.document.documentType)} eyebrow="Rider authority · Evidence review" wide onClose={() => setPreview(null)}><div className="space-y-5"><div className="overflow-hidden rounded-2xl border border-slate-200 bg-slate-100 p-3"><img className="mx-auto max-h-[65vh] w-full object-contain" src={preview.document.documentUrl} alt={`${riderStatusLabel(preview.document.documentType)} uploaded by ${preview.riderName}`} /></div><div className="grid gap-3 rounded-2xl bg-slate-50 p-4 text-sm sm:grid-cols-2"><p><span className="font-bold">Rider:</span> {preview.riderName}</p><p><span className="font-bold">Document status:</span> {riderStatusLabel(preview.document.status)}</p>{preview.document.reviewNote && <p className="sm:col-span-2"><span className="font-bold">Review note:</span> {preview.document.reviewNote}</p>}</div><div className="flex justify-end"><button type="button" className="rounded-xl bg-ink px-4 py-3 text-sm font-bold text-white" onClick={() => setPreview(null)}>Close document</button></div></div></Modal>}
   </div>;
 }
@@ -1217,8 +1306,8 @@ function AuthorityRiderPayoutPanel() {
       ? 'Record that this approved settlement has been paid.'
       : 'Void this settlement record. This does not reverse the delivered order.';
 
-  return <section className="mx-auto max-w-7xl px-5 pb-10 pt-2 sm:px-8 sm:pb-14" aria-labelledby="rider-payouts-heading">
-    <div className="border-t border-slate-200 pt-10">
+  return <section className="mx-auto max-w-7xl px-5 py-6 sm:px-8 sm:py-8" aria-labelledby="rider-payouts-heading">
+    <div>
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Settlement control</p>
@@ -1887,7 +1976,13 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [workspace, setWorkspace] = useState<'profile' | 'menu' | 'orders'>('profile');
+  const [workspace, setWorkspace] = useState<'profile' | 'menu' | 'orders' | 'analytics'>('profile');
+  const ownerTabRefs = useRef<Record<'profile' | 'menu' | 'orders' | 'analytics', HTMLButtonElement | null>>({
+    profile: null,
+    menu: null,
+    orders: null,
+    analytics: null,
+  });
 
   async function loadRestaurants(preferredId?: string | null) {
     const listing = await api<{ restaurants: RestaurantSummary[]; availableRestaurants: RestaurantSummary[] }>('/owner/restaurants');
@@ -1921,7 +2016,7 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
   }, []);
 
   async function selectRestaurant(id: string) {
-    setSwitching(true); setError(''); setNotice(''); setWorkspace('profile');
+    setSwitching(true); setError(''); setNotice('');
     try {
       localStorage.setItem('ownerRestaurantId', id);
       setSelectedRestaurantId(id);
@@ -2041,17 +2136,62 @@ function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; onSignOu
         <div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
           <div>
             <p className="text-sm font-bold uppercase tracking-[.18em] text-brand">Restaurant workspace</p>
-            <h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">{workspace === 'orders' ? 'Order queue' : workspace === 'menu' ? 'Menu management' : restaurant ? 'Restaurant settings' : 'Set up your restaurant'}</h1>
-            <p className="mt-2 max-w-xl text-slate-500">{workspace === 'orders' ? 'Review new orders, move accepted meals through the kitchen, and prepare them for pickup.' : workspace === 'menu' ? 'Build a customer-ready menu with real prices, choices, availability, and scheduled promotions.' : 'Keep your storefront accurate so customers know exactly when and how to order.'}</p>
+            <h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">{workspace === 'analytics' ? 'Restaurant analytics' : workspace === 'orders' ? 'Order queue' : workspace === 'menu' ? 'Menu management' : restaurant ? 'Restaurant settings' : 'Set up your restaurant'}</h1>
+            <p className="mt-2 max-w-xl text-slate-500">{workspace === 'analytics' ? 'Track revenue, order conversion, top-selling dishes, kitchen prep speed, and promotion performance.' : workspace === 'orders' ? 'Review new orders, move accepted meals through the kitchen, and prepare them for pickup.' : workspace === 'menu' ? 'Build a customer-ready menu with real prices, choices, availability, and scheduled promotions.' : 'Keep your storefront accurate so customers know exactly when and how to order.'}</p>
           </div>
           {restaurant && <span className={`w-fit rounded-full px-3 py-1.5 text-sm font-bold ${statusTone[form.status]}`}>{form.status === 'OPEN' ? '● Open for orders' : form.status === 'BUSY' ? '● Busy right now' : '● Closed'}</span>}
         </div>
 
-        <nav className="mb-6 flex w-fit rounded-2xl bg-white p-1.5 shadow-sm ring-1 ring-slate-200" aria-label="Restaurant workspace">
-          {(['profile', 'menu', 'orders'] as const).map((view) => <button key={view} type="button" onClick={() => setWorkspace(view)} className={`rounded-xl px-4 py-2.5 text-sm font-bold transition ${workspace === view ? 'bg-brand text-white shadow-sm' : 'text-slate-500 hover:text-ink'}`}>{view === 'profile' ? 'Restaurant profile' : view === 'menu' ? 'Menu & pricing' : 'Orders'}</button>)}
-        </nav>
+        <div
+          role="tablist"
+          aria-label="Restaurant workspace"
+          className="workspace-tablist mb-6 w-full gap-1 rounded-2xl bg-white p-1.5 shadow-sm ring-1 ring-slate-200 sm:w-fit"
+        >
+          {(['profile', 'menu', 'orders', 'analytics'] as const).map((view, idx, all) => {
+            const selected = workspace === view;
+            const label = view === 'profile' ? 'Restaurant profile' : view === 'menu' ? 'Menu & pricing' : view === 'orders' ? 'Orders' : 'Analytics';
+            return (
+              <button
+                key={view}
+                ref={(node) => { ownerTabRefs.current[view] = node; }}
+                id={`owner-tab-${view}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                onKeyDown={(event) => {
+                  let nextIdx = idx;
+                  if (event.key === 'ArrowRight') nextIdx = (idx + 1) % all.length;
+                  else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + all.length) % all.length;
+                  else if (event.key === 'Home') nextIdx = 0;
+                  else if (event.key === 'End') nextIdx = all.length - 1;
+                  else return;
+                  event.preventDefault();
+                  const nextKey = all[nextIdx];
+                  ownerTabRefs.current[nextKey]?.focus();
+                  ownerTabRefs.current[nextKey]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                }}
+                onClick={() => setWorkspace(view)}
+                className={`workspace-tab rounded-xl px-4 py-2.5 text-sm font-bold transition ${selected ? 'bg-brand text-white shadow-sm' : 'text-slate-600 hover:text-ink'}`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
 
-        {workspace === 'orders' ? restaurant ? <RestaurantOrders restaurantId={restaurant.id} /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Manage a restaurant to view orders</p><p className="mt-2 text-slate-500">Claim an existing restaurant or complete your restaurant profile first.</p></div> : workspace === 'profile' ? <form onSubmit={save} className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+        {workspace === 'analytics' ? (
+          <div role="tabpanel" aria-labelledby="owner-tab-analytics">
+            {restaurant ? (
+              <OwnerAnalyticsPanel restaurantId={restaurant.id} />
+            ) : (
+              <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm">
+                <p className="text-lg font-black">Manage a restaurant to view analytics</p>
+                <p className="mt-2 text-slate-500">Claim an existing restaurant or complete your restaurant profile first.</p>
+              </div>
+            )}
+          </div>
+        ) : workspace === 'orders' ? restaurant ? <RestaurantOrders restaurantId={restaurant.id} /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Manage a restaurant to view orders</p><p className="mt-2 text-slate-500">Claim an existing restaurant or complete your restaurant profile first.</p></div> : workspace === 'profile' ? <form onSubmit={save} className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="space-y-6">
             <section className="overflow-hidden rounded-3xl bg-white shadow-sm ring-1 ring-slate-200">
               <div className="relative h-44 bg-gradient-to-br from-brand via-emerald-700 to-teal-600">

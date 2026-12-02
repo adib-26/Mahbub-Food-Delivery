@@ -285,6 +285,8 @@ GET    /api/owner/restaurant
 POST   /api/owner/restaurant
 PUT    /api/owner/restaurant
 POST   /api/owner/restaurant/:id/claim
+GET    /api/owner/analytics?restaurantId=&range=7d|30d|90d|all
+GET    /api/owner/analytics/export?restaurantId=&range=7d|30d|90d|all
 GET    /api/owner/orders
 PATCH  /api/owner/orders/:id
 GET    /api/owner/menu
@@ -336,6 +338,8 @@ PATCH /api/admin/riders/:userId/verification
 PATCH /api/admin/riders/:userId/documents/:documentId
 DELETE /api/admin/riders/:userId/documents/:documentId
 POST  /api/admin/riders/:userId/verification/cancel
+GET   /api/admin/analytics?range=7d|30d|90d|all
+GET   /api/admin/analytics/export?range=7d|30d|90d|all
 GET   /api/admin/rider-payout-policy
 PUT   /api/admin/rider-payout-policy
 GET   /api/admin/rider-payouts
