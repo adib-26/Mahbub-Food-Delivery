@@ -81,7 +81,9 @@ export function loadGoogleMaps() {
 
   const apiKey = googleMapsApiKey();
   if (!apiKey) {
-    return Promise.reject(new Error('Google Maps is not configured. Add VITE_GOOGLE_MAPS_API_KEY to the web environment.'));
+    return Promise.reject(
+      new Error('Google Maps is not configured. Add VITE_GOOGLE_MAPS_API_KEY to the web environment.'),
+    );
   }
 
   const existingGoogle = (window as WindowWithGoogle).google;
@@ -98,7 +100,11 @@ export function loadGoogleMaps() {
     googleWindow.gm_authFailure = () => {
       previousAuthFailure?.();
       window.dispatchEvent(new Event(GOOGLE_MAPS_AUTH_FAILURE_EVENT));
-      reject(new Error('Google Maps rejected this browser key. Enable Maps JavaScript API, billing, and this website URL in Google Cloud.'));
+      reject(
+        new Error(
+          'Google Maps rejected this browser key. Enable Maps JavaScript API, billing, and this website URL in Google Cloud.',
+        ),
+      );
     };
     googleWindow.__mahbubGoogleMapsReady = () => {
       const google = googleWindow.google;
@@ -128,16 +134,24 @@ export async function geocodeMalaysiaQuery(query: string) {
   const trimmed = query.trim();
   if (trimmed.length < 2) throw new Error('Enter a place name first.');
   const { place } = await api<{ place: GooglePlace }>(`/geocode?query=${encodeURIComponent(trimmed)}`);
-  if (!locationFromPlace(place)) throw new Error('We could not find that place in Malaysia. Try a landmark, postcode, or fuller address.');
+  if (!locationFromPlace(place))
+    throw new Error('We could not find that place in Malaysia. Try a landmark, postcode, or fuller address.');
   return place;
 }
 
 export async function reverseGeocodeLocation(location: MapsLatLngLiteral) {
-  const { place } = await api<{ place: GooglePlace | null }>(`/geocode/reverse?lat=${location.lat}&lng=${location.lng}`);
+  const { place } = await api<{ place: GooglePlace | null }>(
+    `/geocode/reverse?lat=${location.lat}&lng=${location.lng}`,
+  );
   return place || undefined;
 }
 
-export function addMapPin(googleMaps: GoogleMapsApi, map: GoogleMap, position: MapsLatLngLiteral, title: string): MapPin {
+export function addMapPin(
+  googleMaps: GoogleMapsApi,
+  map: GoogleMap,
+  position: MapsLatLngLiteral,
+  title: string,
+): MapPin {
   return new googleMaps.maps.Marker({ map, position, title });
 }
 

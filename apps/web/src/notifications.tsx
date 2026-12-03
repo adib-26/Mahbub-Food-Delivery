@@ -121,6 +121,9 @@ export function NotificationsPanel() {
   const [preferences, setPreferences] = useState<Preferences>(initialPreferences);
   const [phone, setPhone] = useState<string | null>(null);
   const [phoneDraft, setPhoneDraft] = useState('');
+  const [phoneVerified, setPhoneVerified] = useState(false);
+  const [confirmationCode, setConfirmationCode] = useState('');
+  const [sendingCode, setSendingCode] = useState(false);
   const [whatsappConfigured, setWhatsappConfigured] = useState(false);
   const [filter, setFilter] = useState<'ALL' | Category>('ALL');
   const [loading, setLoading] = useState(true);
@@ -141,7 +144,7 @@ export function NotificationsPanel() {
     let mounted = true;
     Promise.all([
       api<{ notifications: NotificationRecord[]; unreadCount: number }>('/notifications'),
-      api<{ preferences: Preferences; phone: string | null; whatsappConfigured?: boolean }>('/notification-preferences'),
+      api<{ preferences: Preferences; phone: string | null; phoneVerified?: boolean; whatsappConfigured?: boolean }>('/notification-preferences'),
     ]).then(([notificationResponse, preferenceResponse]) => {
       if (!mounted) return;
       setNotifications(notificationResponse.notifications);
@@ -149,6 +152,7 @@ export function NotificationsPanel() {
       setPreferences(preferenceResponse.preferences);
       setPhone(preferenceResponse.phone);
       setPhoneDraft(preferenceResponse.phone || '');
+      setPhoneVerified(Boolean(preferenceResponse.phoneVerified));
       setWhatsappConfigured(Boolean(preferenceResponse.whatsappConfigured));
     }).catch((requestError) => mounted && setError(errorMessage(requestError))).finally(() => mounted && setLoading(false));
     const interval = window.setInterval(() => void loadNotifications().catch(() => undefined), 30000);
@@ -174,18 +178,44 @@ export function NotificationsPanel() {
   async function savePreferences() {
     setSaving(true); setSaved(false); setError('');
     try {
-      const response = await api<{ preferences: Preferences; phone: string | null; whatsappConfigured?: boolean }>('/notification-preferences', {
+      const response = await api<{ preferences: Preferences; phone: string | null; phoneVerified?: boolean; whatsappConfigured?: boolean }>('/notification-preferences', {
         method: 'PUT',
         body: JSON.stringify({ ...preferences, phone: phoneDraft.trim() || null }),
       });
       setPreferences(response.preferences);
       setPhone(response.phone);
       setPhoneDraft(response.phone || '');
+      setPhoneVerified(Boolean(response.phoneVerified));
       setWhatsappConfigured(Boolean(response.whatsappConfigured));
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2400);
     } catch (requestError) { setError(errorMessage(requestError)); }
     finally { setSaving(false); }
+  }
+
+  async function sendWhatsAppCode() {
+    setSendingCode(true); setError('');
+    try {
+      await api('/notification-preferences/whatsapp/code', { method: 'POST', body: JSON.stringify({ phone: phoneDraft.trim() }) });
+      setSaved(true);
+      window.setTimeout(() => setSaved(false), 2400);
+    } catch (requestError) { setError(errorMessage(requestError)); }
+    finally { setSendingCode(false); }
+  }
+
+  async function confirmWhatsAppCode() {
+    setSendingCode(true); setError('');
+    try {
+      const response = await api<{ phone: string; phoneVerified: boolean }>('/notification-preferences/whatsapp/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ phone: phoneDraft.trim(), code: confirmationCode.trim() }),
+      });
+      setPhone(response.phone);
+      setPhoneDraft(response.phone);
+      setPhoneVerified(response.phoneVerified);
+      setConfirmationCode('');
+    } catch (requestError) { setError(errorMessage(requestError)); }
+    finally { setSendingCode(false); }
   }
 
   async function sendTestWhatsApp() {
@@ -210,7 +240,7 @@ export function NotificationsPanel() {
 
   const channels: Array<{ key: keyof Preferences; label: string; description: string; icon: string; available: boolean }> = [
     { key: 'emailEnabled', label: 'Email', description: 'Order receipts and important updates', icon: '✉', available: true },
-    { key: 'smsEnabled', label: 'WhatsApp', description: phone ? `Order alerts to ${phone}` : 'Add your WhatsApp number to activate alerts', icon: '⌁', available: Boolean(phoneDraft.trim() || phone) },
+    { key: 'smsEnabled', label: 'WhatsApp', description: phoneVerified && phone ? `Confirmed alerts to ${phone}` : 'Confirm your number with a code before alerts can be sent', icon: '⌁', available: phoneVerified && phoneDraft.trim() === (phone || '') },
     { key: 'pushEnabled', label: 'Push notifications', description: 'Instant alerts on this device', icon: '◉', available: true },
     { key: 'realtimeEnabled', label: 'Real-time feed', description: 'Updates appear in your account automatically', icon: '↯', available: true },
   ];
@@ -286,11 +316,15 @@ export function NotificationsPanel() {
         </div>
         <div className="mt-5 rounded-2xl border border-sage bg-sage/20 p-4">
           <label className="block text-sm font-bold text-slate-700" htmlFor="whatsapp-number">WhatsApp number</label>
-          <input id="whatsapp-number" name="tel" className="field mt-1.5 !mb-0" type="tel" inputMode="tel" autoComplete="tel" placeholder="+60 12 345 6789" minLength={8} maxLength={30} value={phoneDraft} onChange={(event) => { setPhoneDraft(event.target.value); if (!event.target.value.trim()) setPreference('smsEnabled', false); }} />
-          <p className="mt-2 text-xs leading-5 text-slate-500">Use the same number you allow-listed in the Vonage WhatsApp sandbox. Malaysian numbers without a country code are saved as +60.</p>
+          <input id="whatsapp-number" name="tel" className="field mt-1.5 !mb-0" type="tel" inputMode="tel" autoComplete="tel" placeholder="+60 12 345 6789" minLength={8} maxLength={30} value={phoneDraft} onChange={(event) => { setPhoneDraft(event.target.value); setPhoneVerified(false); if (!event.target.value.trim()) setPreference('smsEnabled', false); }} />
+          <p className="mt-2 text-xs leading-5 text-slate-500">Confirm the number with a WhatsApp code before Mahbub can send order alerts. Malaysian numbers without a country code are saved as +60.</p>
+          {phoneVerified && phoneDraft.trim() === (phone || '') && <p className="mt-2 text-xs font-semibold text-emerald-800">This number is confirmed.</p>}
           {!whatsappConfigured && <p className="mt-2 text-xs font-semibold text-amber-800">WhatsApp sending needs <code>VONAGE_API_KEY</code> and <code>VONAGE_API_SECRET</code> in your local <code>.env</code>. That file stays on this machine and is not pushed to GitHub.</p>}
-          <div className="mt-3">
-            <button type="button" className="rounded-xl border border-brand px-3 py-2 text-sm font-bold text-brand hover:bg-white disabled:opacity-50" disabled={testing || saving || !phone || !whatsappConfigured} onClick={() => void sendTestWhatsApp()}>{testing ? 'Sending…' : 'Send test WhatsApp'}</button>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" className="rounded-xl border border-brand px-3 py-2 text-sm font-bold text-brand hover:bg-white disabled:opacity-50" disabled={sendingCode || saving || phoneDraft.trim().length < 8 || !whatsappConfigured} onClick={() => void sendWhatsAppCode()}>{sendingCode ? 'Sending…' : 'Send confirmation code'}</button>
+            <input className="field !mb-0 w-32" inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="6-digit code" value={confirmationCode} onChange={(event) => setConfirmationCode(event.target.value)} />
+            <button type="button" className="rounded-xl bg-brand px-3 py-2 text-sm font-bold text-white disabled:opacity-50" disabled={sendingCode || confirmationCode.trim().length !== 6} onClick={() => void confirmWhatsAppCode()}>Confirm number</button>
+            <button type="button" className="rounded-xl border border-brand px-3 py-2 text-sm font-bold text-brand hover:bg-white disabled:opacity-50" disabled={testing || saving || !phoneVerified || !whatsappConfigured} onClick={() => void sendTestWhatsApp()}>{testing ? 'Sending…' : 'Send test WhatsApp'}</button>
           </div>
         </div>
         <div className="mt-5 grid gap-3 sm:grid-cols-2">{channels.map((channel) => <div key={channel.key} className={`flex items-center gap-3 rounded-2xl border p-4 transition ${preferences[channel.key] ? 'border-sage bg-sage/30' : 'border-slate-200'}`}><span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-white text-lg font-black text-brand shadow-sm">{channel.icon}</span><div className="min-w-0 flex-1"><p className="font-bold">{channel.label}</p><p className="mt-0.5 text-xs leading-5 text-slate-500">{channel.description}</p></div><Toggle checked={channel.available && Boolean(preferences[channel.key])} onChange={(value) => channel.available && setPreference(channel.key, value)} label={`Toggle ${channel.label}`} disabled={!channel.available} /></div>)}</div>

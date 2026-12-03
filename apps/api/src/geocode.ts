@@ -58,41 +58,57 @@ function toPlace(result: NonNullable<GoogleGeocodeResponse['results']>[number]):
 async function requestGeocode(params: URLSearchParams) {
   const apiKey = geocodingApiKey();
   if (!apiKey) {
-    throw new GeocodeLookupError('Geocoding is not configured. Add GOOGLE_GEOCODING_API_KEY to the API environment.', 'misconfigured');
+    throw new GeocodeLookupError(
+      'Geocoding is not configured. Add GOOGLE_GEOCODING_API_KEY to the API environment.',
+      'misconfigured',
+    );
   }
   params.set('key', apiKey);
   const response = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?${params.toString()}`, {
     signal: AbortSignal.timeout(8_000),
   }).catch(() => {
-    throw new GeocodeLookupError('Google Geocoding API is temporarily unavailable. Try again in a moment.', 'unavailable');
+    throw new GeocodeLookupError(
+      'Google Geocoding API is temporarily unavailable. Try again in a moment.',
+      'unavailable',
+    );
   });
   if (!response.ok) {
-    throw new GeocodeLookupError('Google Geocoding API is temporarily unavailable. Try again in a moment.', 'unavailable');
+    throw new GeocodeLookupError(
+      'Google Geocoding API is temporarily unavailable. Try again in a moment.',
+      'unavailable',
+    );
   }
   const body = (await response.json()) as GoogleGeocodeResponse;
   if (body.status && body.status !== 'OK') {
-    console.warn(
-      `Geocoding API ${body.status}${body.error_message ? `: ${body.error_message}` : ''}`,
-    );
+    console.warn(`Geocoding API ${body.status}${body.error_message ? `: ${body.error_message}` : ''}`);
   }
   return body;
 }
 
-export async function geocodeAddress(query: string) {
+function isMalaysiaCountry(country: string) {
+  const normalized = country.trim().toLowerCase();
+  return normalized === 'my' || normalized === 'malaysia';
+}
+
+export async function geocodeAddress(query: string, options?: { country?: string }) {
   const trimmed = query.trim();
   if (trimmed.length < 2) {
     throw new GeocodeLookupError('Enter a place name first.', 'not-found');
   }
 
-  // Try with a Malaysia hint first. Skip the second attempt when it would repeat the first.
-  const attempts = [...new Set([
-    /malaysia/i.test(trimmed) ? trimmed : `${trimmed}, Malaysia`,
-    trimmed,
-  ])];
+  const country = options?.country?.trim();
+  const malaysia = !country || isMalaysiaCountry(country);
+  // Malaysia lookups try a country hint first. Another country is looked up as written,
+  // so a saved address outside Malaysia stays outside the delivery radius.
+  const attempts = malaysia
+    ? [...new Set([/malaysia/i.test(trimmed) ? trimmed : `${trimmed}, Malaysia`, trimmed])]
+    : [trimmed];
 
   let lastStatus = 'ZERO_RESULTS';
   for (const address of attempts) {
-    const params = new URLSearchParams({ address, region: 'my', language: 'en' });
+    const params = new URLSearchParams({ address, language: 'en' });
+    if (malaysia) params.set('region', 'my');
+    if (country && isMalaysiaCountry(country)) params.set('components', 'country:MY');
     const body = await requestGeocode(params);
     lastStatus = body.status;
     if (body.status === 'OK') {
@@ -109,7 +125,9 @@ export async function geocodeAddress(query: string) {
 
   throw new GeocodeLookupError(
     lastStatus === 'ZERO_RESULTS'
-      ? 'We could not find that place in Malaysia. Try a landmark, postcode, or fuller address.'
+      ? malaysia
+        ? 'We could not find that place in Malaysia. Try a landmark, postcode, or fuller address.'
+        : 'We could not find that address. Try a landmark, postcode, or fuller address.'
       : 'Google could not look up that place. Check the Geocoding API key.',
     'not-found',
   );

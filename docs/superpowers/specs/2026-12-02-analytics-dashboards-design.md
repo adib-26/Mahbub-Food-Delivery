@@ -66,6 +66,7 @@ CREATE INDEX IF NOT EXISTS order_status_events_status_time_idx ON order_status_e
 To avoid further bloating `apps/api/src/routes.ts`, all analytics domain logic lives in a dedicated module `apps/api/src/analytics.ts`:
 
 ### Pure, Unit-Testable Helpers
+
 - `analyticsRangeSchema`: Zod schema validating `'7d' | '30d' | '90d' | 'all'` (default `'30d'`).
 - `resolveAnalyticsWindow(range, now?)`: returns `{ range, days, currentStart, currentEnd, previousStart, previousEnd }`.
 - `calculateDeltaPercent(current, previous)`: handles zero/null edge cases cleanly with 1-decimal rounding.
@@ -74,6 +75,7 @@ To avoid further bloating `apps/api/src/routes.ts`, all analytics domain logic l
 - `formatOwnerAnalyticsCsv(data)` & `formatAdminAnalyticsCsv(data)`: produces clean, multi-section UTF-8 CSV exports.
 
 ### Database Query Functions
+
 - `getOwnerAnalytics(pool, restaurantId, range)`: runs parallel parameterized SQL queries scoped strictly to `restaurant_id = $1`.
 - `getAdminAnalytics(pool, range)`: runs parallel parameterized SQL queries across the entire platform.
 
@@ -162,12 +164,15 @@ To avoid further bloating `apps/api/src/routes.ts`, all analytics domain logic l
 ## 5. Frontend Architecture (`apps/web/src/analytics.tsx` + wiring in `apps/web/src/main.tsx` & `apps/web/src/api.ts`)
 
 ### Authenticated Binary/CSV Download Helper (`apps/web/src/api.ts`)
+
 Add `downloadAuthenticatedCsv(path: string, fallbackFilename: string): Promise<void>` in `apps/web/src/api.ts`:
+
 - Sends `Authorization: Bearer <accessToken>` header.
 - Throws a parsed error message if `!response.ok`.
 - Reads `Content-Disposition` filename (falling back to `fallbackFilename`), creates a temporary `Blob` URL, triggers browser download, and revokes the URL cleanly.
 
 ### Dedicated Analytics UI Module (`apps/web/src/analytics.tsx`)
+
 Exports two self-contained panels plus internal zero-dependency SVG chart primitives styled in Mahbub’s palette (`brand` emerald `#1e6b4d`, `ink`, `cream`, `sage`) with `tabular-nums`:
 
 - **Reusable primitives:**
@@ -187,6 +192,7 @@ Exports two self-contained panels plus internal zero-dependency SVG chart primit
   - Sections: KPI grid (Platform GMV, Delivered GMV, Orders, AOV, Completion Rate, Avg Delivery Time, Active Restaurants, Open Support Cases), Interactive GMV/Orders Timeline (plus Rider Earnings readout), Order Funnel + Payment Split, Top 10 Restaurant Leaderboard table, Rider Operations & Payout Liability snapshot, Support Desk Health card.
 
 ### Workspace Navigation Updates (`apps/web/src/main.tsx`)
+
 1. **`RestaurantDashboard`:**
    - Extend `workspace` state from `'profile' | 'menu' | 'orders'` to `'profile' | 'menu' | 'orders' | 'analytics'`.
    - Add **Analytics** tab button to the existing workspace nav bar.

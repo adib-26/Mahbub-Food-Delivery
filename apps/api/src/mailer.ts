@@ -13,13 +13,17 @@ const from = () => process.env.SMTP_FROM || 'no-reply@mahbub-food.local';
 // Notification text includes owner- and rider-controlled values (restaurant names,
 // item names, rejection notes), so it must never be interpreted as HTML.
 export function escapeHtml(value: string) {
-  return value.replace(/[&<>"']/g, (character) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[character] as string);
+  return value.replace(
+    /[&<>"']/g,
+    (character) =>
+      ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      })[character] as string,
+  );
 }
 
 export async function sendLink(to: string, subject: string, path: string) {

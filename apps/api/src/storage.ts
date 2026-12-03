@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import type { S3Client } from '@aws-sdk/client-s3';
+import sharp from 'sharp';
 
 // Image bytes live in file storage (a local directory or an S3-compatible bucket). Database
 // columns hold a reference such as "upload:public/<uuid>.webp". External https URLs, and data
@@ -22,6 +23,7 @@ const KEY_PATTERN = /^(public|private)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 const CONTENT_TYPES: Record<ImageType['extension'], string> = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' };
 const DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
 const PRIVATE_URL_TTL_SECONDS = 60 * 60;
+const MAX_IMAGE_PIXELS = 50_000_000;
 // Expiry times are rounded up to this step so a signed URL stays identical for a while,
 // which lets the browser reuse the image instead of downloading it on every refresh.
 const PRIVATE_URL_STEP_SECONDS = 15 * 60;
@@ -66,6 +68,32 @@ function decodeImageDataUrl(value: string) {
   const bytes = Buffer.from(match[1], 'base64');
   const type = detectImageType(bytes);
   return type ? { bytes, ...type } : undefined;
+}
+
+export async function stripImageMetadata(image: { bytes: Buffer } & ImageType) {
+  try {
+    // Sharp drops all metadata on output unless keepExif/withMetadata is used. rotate()
+    // applies EXIF orientation to the pixels first so stripping the tag does not twist photos.
+    // https://sharp.pixelplumbing.com/api-output
+    const pipeline = sharp(image.bytes, {
+      animated: false,
+      failOn: 'error',
+      limitInputPixels: MAX_IMAGE_PIXELS,
+      pages: 1,
+      sequentialRead: true,
+    }).rotate();
+    const output = image.extension === 'jpg'
+      ? await pipeline.jpeg({ quality: 90 }).toBuffer()
+      : image.extension === 'webp'
+        ? await pipeline.webp({ quality: 90 }).toBuffer()
+        : await pipeline.png().toBuffer();
+    const outputType = detectImageType(output);
+    if (!outputType || outputType.extension !== image.extension) throw new InvalidImageError();
+    return { bytes: output, ...outputType };
+  } catch (error) {
+    if (error instanceof InvalidImageError) throw error;
+    throw new InvalidImageError();
+  }
 }
 
 export function isStoredFileRef(value: unknown): value is string {
@@ -203,6 +231,11 @@ export function storage() {
   return storageDriver;
 }
 
+/** Drops the cached driver so tests can point storage at a temporary directory. */
+export function resetStorageForTests() {
+  storageDriver = undefined;
+}
+
 /**
  * Called at startup so a bad configuration (unknown driver, missing bucket, or an upload
  * directory the process cannot write to) stops the API with a clear error.
@@ -278,8 +311,9 @@ export function storedRefFromPublicUrl(value: string) {
 }
 
 export async function storeImageDataUrl(dataUrl: string, visibility: FileVisibility) {
-  const image = decodeImageDataUrl(dataUrl);
-  if (!image) throw new InvalidImageError();
+  const decoded = decodeImageDataUrl(dataUrl);
+  if (!decoded) throw new InvalidImageError();
+  const image = await stripImageMetadata(decoded);
   const key = `${visibility}/${crypto.randomUUID()}.${image.extension}`;
   await storage().put(key, image.bytes, image.contentType);
   return `${REF_PREFIX}${key}`;
@@ -381,6 +415,69 @@ const inlineImageColumns: Array<{ table: string; column: string; visibility: Fil
   { table: 'delivery_proofs', column: 'proof_url', visibility: 'private' },
 ];
 
+/** True when a stored file still carries EXIF, GPS, XMP, or IPTC. Clean re-encodes are skipped. */
+export async function imageHasEmbeddedMetadata(bytes: Buffer) {
+  try {
+    const meta = await sharp(bytes, { failOn: 'none', limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
+    return Boolean(meta.exif || meta.iptc || meta.xmp);
+  } catch {
+    return false;
+  }
+}
+
+async function readStoredBytes(key: string) {
+  const file = await storage().get(key);
+  if (!file) return undefined;
+  const chunks: Buffer[] = [];
+  for await (const chunk of file.body) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Re-encodes files already in storage that still contain photo metadata.
+ * Safe to run repeatedly: a file with no EXIF, XMP, or IPTC is left unchanged.
+ */
+export async function rewriteStoredImageMetadata(db: Queryable) {
+  const keys = new Set<string>();
+  for (const target of inlineImageColumns) {
+    let lastId = '00000000-0000-0000-0000-000000000000';
+    for (;;) {
+      const batch = await db.query(
+        `SELECT id, ${target.column} AS value FROM ${target.table}
+         WHERE ${target.column} LIKE 'upload:%' AND id > $1 ORDER BY id LIMIT 25`,
+        [lastId],
+      );
+      if (!batch.rows.length) break;
+      for (const row of batch.rows) {
+        const id = String(row.id);
+        const value = String(row.value);
+        lastId = id;
+        if (isStoredFileRef(value)) keys.add(value.slice(REF_PREFIX.length));
+      }
+    }
+  }
+
+  let rewritten = 0;
+  for (const key of keys) {
+    const bytes = await readStoredBytes(key);
+    const type = bytes && detectImageType(bytes);
+    if (!bytes || !type || !(await imageHasEmbeddedMetadata(bytes))) continue;
+    try {
+      const stripped = await stripImageMetadata({ bytes, ...type });
+      await storage().put(key, stripped.bytes, stripped.contentType);
+      rewritten += 1;
+    } catch (error) {
+      console.warn(JSON.stringify({
+        level: 'warn',
+        event: 'stored_image_metadata_skipped',
+        key,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      }));
+    }
+  }
+  return rewritten;
+}
+
 /**
  * Moves images that earlier versions stored inline as data URLs into file storage.
  * Safe to run repeatedly: only rows that still hold a data URL are touched, and a value
@@ -405,7 +502,13 @@ export async function migrateInlineImages(db: Queryable) {
           console.warn(JSON.stringify({ level: 'warn', event: 'inline_image_skipped', table: target.table, column: target.column, id }));
           continue;
         }
-        const ref = await storeImageDataUrl(value, target.visibility);
+        let ref: string;
+        try {
+          ref = await storeImageDataUrl(value, target.visibility);
+        } catch {
+          console.warn(JSON.stringify({ level: 'warn', event: 'inline_image_skipped', table: target.table, column: target.column, id }));
+          continue;
+        }
         const updated = await db.query(
           `UPDATE ${target.table} SET ${target.column}=$2 WHERE id=$1 AND ${target.column}=$3`,
           [id, ref, value],

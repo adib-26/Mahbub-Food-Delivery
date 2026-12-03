@@ -34,7 +34,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Role-based registration and sign-in (`Customer`, `Restaurant owner`, or `Rider`) with the correct workspace opened for each account
 - Multi-restaurant owner workspace: choose a managed restaurant, claim an unassigned existing restaurant, or create a new one. After a claim, the owner sees only orders placed from that point, so earlier customers' details stay private
 - Restaurant profile management: logo and banner (JPG, PNG, or WebP), address, phone, description, and cuisine categories
-- Weekly business hours for every day, delivery radius, minimum order, and Open / Busy / Closed controls
+- Weekly business hours for every day, delivery radius, minimum order, and Open / Busy / Closed controls. Checkout enforces the published schedule in Malaysia time, including hours that run past midnight, and rejects addresses beyond the restaurant's radius using straight-line distance
 - Menu catalogue with categories, item pricing, image uploads, display order, availability, and preparation times
 - Configurable variation and add-on groups with choices, availability, selection limits, and price adjustments
 - Item-level percentage or fixed-amount discounts with start/end scheduling
@@ -98,10 +98,10 @@ npm run db:migrate
 npm run dev
 ```
 
-| Service | URL |
-|---------|-----|
-| Web | http://localhost:5173 |
-| API | http://localhost:4000 |
+| Service | URL                   |
+| ------- | --------------------- |
+| Web     | http://localhost:5173 |
+| API     | http://localhost:4000 |
 | Mailpit | http://localhost:8025 |
 
 API health check: `http://localhost:4000/health`.
@@ -113,7 +113,7 @@ Registration and password-reset emails are captured by Mailpit at http://localho
 ```bash
 docker compose up -d db mailpit
 npm install                  # only if dependencies changed
-npm run db:migrate           # always after schema.sql changes
+npm run db:migrate           # always after adding a file under apps/api/src/db/migrations
 npm run dev
 ```
 
@@ -138,7 +138,7 @@ docker compose run --rm api npm run db:migrate:prod
 
 `--build` rebuilds the API and web images so containers pick up your latest source.
 
-Both images build from the repository root and install dependencies with `npm ci` from `package-lock.json`, so containers run the same package versions as local development. The API container runs as the unprivileged `node` user, and the web image's Nginx sends long-lived cache headers for fingerprinted assets plus basic security headers.
+Both images build from the repository root and install dependencies with `npm ci` from `package-lock.json`, so containers run the same package versions as local development. The API container runs as the unprivileged `node` user, and the web image's Nginx sends long-lived cache headers for fingerprinted assets plus security headers, including a Content Security Policy for the app and Google Maps.
 
 Stop the stack:
 
@@ -164,6 +164,8 @@ JWT_ACCESS_SECRET=replace-with-a-long-random-secret
 JWT_REFRESH_SECRET=replace-with-another-long-random-secret
 APP_URL=http://localhost:5173
 API_URL=http://localhost:4000
+VITE_API_URL=http://localhost:4000/api
+CSP_API_ORIGIN=http://localhost:4000
 AUTH_COOKIE_SECURE=
 AUTH_COOKIE_SAME_SITE=strict
 STORAGE_DRIVER=local
@@ -182,6 +184,7 @@ SMTP_FROM=no-reply@mahbub-food.local
 PENDING_ORDER_EXPIRY_HOURS=2
 VONAGE_API_KEY=your-vonage-api-key
 VONAGE_API_SECRET=your-vonage-api-secret
+VONAGE_SIGNATURE_SECRET=your-vonage-signature-secret
 VONAGE_WHATSAPP_FROM=14157386102
 VONAGE_MESSAGES_API_URL=https://messages-sandbox.nexmo.com/v1/messages
 VONAGE_DEFAULT_COUNTRY_CODE=60
@@ -199,31 +202,31 @@ GOOGLE_GEOCODING_API_KEY=your-server-geocoding-key
 Notes:
 
 - **Sessions.** Sign-in sets the refresh token as an `HttpOnly`, `SameSite=Strict` cookie scoped to `/api/auth`, and returns only the 15-minute access token, which the web app keeps in memory. On a reload or when the access token expires, the app calls `POST /api/auth/refresh`; the browser sends the cookie and the API rotates it. Open tabs take turns renewing (Web Locks), so they never invalidate each other's cookie. The cookie is `Secure` when `NODE_ENV=production`; override with `AUTH_COOKIE_SECURE`. Host the web app and API on the same site (for example `app.example.com` and `api.example.com`); if they must live on unrelated domains, set `AUTH_COOKIE_SAME_SITE=none` (HTTPS only) and expect browsers that block third-party cookies to sign users out.
-- **Images.** Logos, banners, menu photos, rider documents, and delivery proofs are stored as files, not in the database. Rows hold a reference such as `upload:public/<uuid>.png`, and API responses turn it into a URL under `${API_URL}/files/...`, so `API_URL` must be the address browsers use to reach the API. Restaurant and menu images are public and cached for a year. Rider documents and delivery proofs are private: they are only reachable through signed links that expire after about an hour and are issued only to users allowed to see them. Replacing or deleting an image deletes its file.
+- **Images.** Logos, banners, menu photos, rider documents, and delivery proofs are stored as files, not in the database. Uploaded images are re-encoded before storage, which removes EXIF, GPS, XMP, IPTC, and other embedded metadata while preserving EXIF orientation in the pixels. `npm run db:migrate` does the same for files already in storage that still contain that metadata, and leaves clean files unchanged. Rows hold a reference such as `upload:public/<uuid>.png`, and API responses turn it into a URL under `${API_URL}/files/...`, so `API_URL` must be the address browsers use to reach the API. Restaurant and menu images are public and cached for a year. Rider documents and delivery proofs are private: they are only reachable through signed links that expire after about an hour and are issued only to users allowed to see them. Replacing or deleting an image deletes its file.
 - **Storage drivers.** `STORAGE_DRIVER=local` (the default) writes to `STORAGE_LOCAL_DIR`, which is `apps/api/uploads` for `npm run dev` and the `api_uploads` volume in Docker Compose. For several API instances or hosts with temporary disks, use `STORAGE_DRIVER=s3` with `STORAGE_S3_BUCKET` and `STORAGE_S3_REGION` (plus `STORAGE_S3_ENDPOINT` and `STORAGE_S3_FORCE_PATH_STYLE=true` for MinIO or other S3-compatible services). Credentials come from the standard AWS variables or an IAM role, and the bucket can stay private because the API streams images to browsers. To serve public images straight from a CDN or public bucket, set `STORAGE_PUBLIC_BASE_URL` to the URL that maps to the bucket (including `STORAGE_S3_PREFIX`); private files still go through signed API links. The API refuses to start when the storage configuration is unusable.
-- **Older data.** `npm run db:migrate` moves images that earlier versions saved inline in the database into the configured storage. It is safe to re-run, and a value that is not a valid PNG, JPEG, or WebP image is left in place and logged.
+- **Older data.** `npm run db:migrate` moves images that earlier versions saved inline in the database into the configured storage, and re-encodes stored files that still contain EXIF, GPS, XMP, or IPTC. It is safe to re-run. A value that is not a valid PNG, JPEG, or WebP image is left in place and logged.
 - For **local `npm run dev`**, `SMTP_HOST=localhost` and `DATABASE_URL=…@localhost:5432…` are correct because Mailpit and Postgres are published on the host.
 - The web Vite config reads the root `.env`, so add `VITE_GOOGLE_MAPS_API_KEY` and `VITE_GOOGLE_MAPS_MAP_ID` there for local development (or export them before starting Vite). Vite does not load arbitrary TOML files automatically.
 - For the **API container**, `docker-compose.yml` overrides `SMTP_HOST=mailpit` and `DATABASE_URL=…@db:5432…` so those services resolve on the Compose network.
 - Pending orders that have not been accepted within `PENDING_ORDER_EXPIRY_HOURS` (2 by default) are automatically cancelled. The API checks at startup, every 15 minutes, and whenever customer or restaurant order lists are loaded.
-- The customer **Account → Addresses** panel draws the map with `VITE_GOOGLE_MAPS_API_KEY` (Maps JavaScript API, Map ID `344249d71a3e2b5d34632aae`). Place search and reverse lookup go through the API using `GOOGLE_GEOCODING_API_KEY` so the Geocoding key stays off the browser. Restrict the map key to HTTP referrers and the geocoding key to the Geocoding API.
-- To enable WhatsApp alerts, set `VONAGE_API_KEY` and `VONAGE_API_SECRET` in `.env`. Messages go through the [Vonage Messages API sandbox](https://dashboard.nexmo.com/messages/sandbox) (`VONAGE_MESSAGES_API_URL` and `VONAGE_WHATSAPP_FROM=14157386102` by default). Allow-list your personal WhatsApp number on that sandbox page, then save the same number in **Account → Notifications** and turn on WhatsApp. Malaysian numbers without a country code use `VONAGE_DEFAULT_COUNTRY_CODE=60`. Sandbox text messages only work inside the 24-hour customer-care window after you message the sandbox number. Mailpit is still only for email.
-- To enable Stripe Checkout, set `STRIPE_SECRET_KEY` and `STRIPE_PUBLISHABLE_KEY` in local `.env` only. The secret key never goes to the browser. Choosing **Pay with Stripe** creates an unpaid order, then redirects to Stripe’s hosted page. After payment, the success URL calls `POST /api/orders/stripe/sync`, and `POST /api/webhooks/stripe` is the source of truth when a webhook secret is configured (`stripe listen --forward-to localhost:4000/api/webhooks/stripe`). Unpaid Stripe orders are hidden from the kitchen. Use `STRIPE_CURRENCY=myr` unless your Stripe account needs another test currency.
+- The customer **Account → Addresses** panel draws the map with `VITE_GOOGLE_MAPS_API_KEY` (Maps JavaScript API, Map ID `344249d71a3e2b5d34632aae`). Place search, reverse lookup, restaurant location geocoding, and geocoding old saved addresses for radius checks go through the API using `GOOGLE_GEOCODING_API_KEY`, so the Geocoding key stays off the browser. Restrict the map key to HTTP referrers and the geocoding key to the Geocoding API.
+- To enable WhatsApp alerts, set `VONAGE_API_KEY` and `VONAGE_API_SECRET` in `.env`. Messages go through the [Vonage Messages API sandbox](https://dashboard.nexmo.com/messages/sandbox) (`VONAGE_MESSAGES_API_URL` and `VONAGE_WHATSAPP_FROM=14157386102` by default). Allow-list your personal WhatsApp number on that sandbox page, then save the same number in **Account → Notifications** and turn on WhatsApp. Malaysian numbers without a country code use `VONAGE_DEFAULT_COUNTRY_CODE=60`. Sandbox text messages only work inside the 24-hour customer-care window after you message the sandbox number. If you configure inbound or status callbacks, also set `VONAGE_SIGNATURE_SECRET` from Vonage's API settings; unsigned callbacks, invalid JWTs, and bodies that do not match the signed `payload_hash` are rejected. Mailpit is still only for email.
+- To enable Stripe Checkout, set `STRIPE_SECRET_KEY` and `STRIPE_PUBLISHABLE_KEY` in local `.env` only. The secret key never goes to the browser. Choosing **Pay with Stripe** creates an unpaid order, then redirects to Stripe’s hosted page. After payment, the success URL calls `POST /api/orders/stripe/sync`, and `POST /api/webhooks/stripe` is the source of truth when a webhook secret is configured (`stripe listen --forward-to localhost:4000/api/webhooks/stripe`). Payment confirmation matches the stored Checkout Session ID, configured currency, and order total. `charge.refunded` records a full or partial refund, including one issued in the Stripe Dashboard, and `charge.dispute.*` records the dispute for the restaurant and for authority staff. Unpaid Stripe orders are hidden from the kitchen. Use `STRIPE_CURRENCY=myr` unless your Stripe account needs another test currency.
 - Refunds go through the Stripe Refunds API with one idempotency key per order, so retries never refund twice. An order shows `REFUND_PENDING` until Stripe accepts the refund and `REFUNDED` afterwards; failed attempts (for example while Stripe is unreachable) are retried every 15 minutes. The API logs a warning at startup when `STRIPE_SECRET_KEY` is set without `STRIPE_WEBHOOK_SECRET`, because without the webhook a payment is only recorded if the customer's browser returns to the success page.
 - Stripe and Vonage credentials stay in the local `.env` file, which is gitignored and is never committed. `.env.example` only has empty placeholders.
 
 ## Database schema
 
-Defined in `apps/api/src/db/schema.sql`:
+Defined in `apps/api/src/db/migrations/001_schema.sql`. Later changes belong in a new numbered file in that directory. `npm run db:migrate` takes a Postgres advisory lock and applies only versions that are not already recorded in `schema_migrations`:
 
-| Area | Tables |
-|------|--------|
-| Auth / users | `users`, `auth_tokens` |
-| Customer | `addresses`, `favorites`, `reviews`, `loyalty_ledger`, `loyalty_reward_coupons` |
-| Restaurant | `restaurants` |
-| Menu | `menu_categories`, `menu_items`, `menu_item_variations`, `menu_item_variation_options`, `menu_item_add_on_groups`, `menu_item_add_ons`, `menu_item_discounts` |
-| Promotions | `coupons` |
-| Orders | `orders`, `order_items`, `order_status_events` |
+| Area         | Tables                                                                                                                                                        |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Auth / users | `users`, `auth_tokens`                                                                                                                                        |
+| Customer     | `addresses`, `favorites`, `reviews`, `loyalty_ledger`, `loyalty_reward_coupons`                                                                               |
+| Restaurant   | `restaurants`                                                                                                                                                 |
+| Menu         | `menu_categories`, `menu_items`, `menu_item_variations`, `menu_item_variation_options`, `menu_item_add_on_groups`, `menu_item_add_ons`, `menu_item_discounts` |
+| Promotions   | `coupons`                                                                                                                                                     |
+| Orders       | `orders`, `order_items`, `order_status_events`                                                                                                                |
 
 Migrations are idempotent (`IF NOT EXISTS` / `ON CONFLICT`) and also seed sample restaurants, categories, items, variations, add-ons, coupons, and one active discount for demos. Orders store subtotal, coupon discount, delivery address snapshot, and optional rider assignment.
 
@@ -281,13 +284,13 @@ POST   /api/notification-preferences/test-whatsapp
 POST   /api/webhooks/vonage/inbound
 POST   /api/webhooks/vonage/status
 ```
+
 ### Website Preview
+
 <img width="1268" height="644" alt="Screenshot 2026-08-26 at 12 02 14 PM" src="https://github.com/user-attachments/assets/2cc2242c-b882-48b6-89ac-dd842c4c41a4" />
 <img width="1235" height="666" alt="Screenshot 2026-08-26 at 12 02 51 PM" src="https://github.com/user-attachments/assets/c2b209e5-e6a6-4d82-b194-18c0445c73ee" />
 <img width="1220" height="640" alt="Screenshot 2026-08-26 at 12 03 48 PM" src="https://github.com/user-attachments/assets/e71a14f4-6a6d-4863-8ee5-5d5339ab5284" />
 <img width="1199" height="648" alt="Screenshot 2026-08-26 at 12 04 33 PM" src="https://github.com/user-attachments/assets/a0d4f141-d100-4504-971c-105ff4268f32" />
-
-
 
 Order placement, restaurant acceptance, rider pickup, and delivery create notification events for the customer. A delivered-order notification offers separate restaurant and rider review actions, and each review is limited to the customer’s own delivered order. Email deliveries are sent through Mailpit/SMTP. WhatsApp deliveries use the Vonage Messages API sandbox; provider message IDs are stored in the delivery history. The notification center polls for new events every 30 seconds and exposes delivery-channel preferences for email, WhatsApp, push, and real-time updates.
 
@@ -300,7 +303,7 @@ GET  /api/coupons?restaurantId=
 POST /api/orders
 ```
 
-`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, an optional `couponCode`, and `paymentMethod` (`CASH` or `STRIPE`). Stripe orders create a Checkout Session and return `checkoutUrl`; the kitchen only sees the order after Stripe reports payment. Cash orders need no saved card. The API does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide, restaurant-specific, or a customer-owned RM2 loyalty reward. Each loyalty reward is unlocked at a 60-point milestone, works at any restaurant, and is redeemed only once.
+`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, an optional `couponCode`, and `paymentMethod` (`CASH` or `STRIPE`). Checkout verifies the saved address is within the restaurant's geocoded delivery radius; missing address or restaurant coordinates are geocoded and saved on demand. Stripe orders create a Checkout Session and return `checkoutUrl`; the kitchen only sees the order after Stripe reports payment. Cash orders need no saved card. The API does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide, restaurant-specific, or a customer-owned RM2 loyalty reward. Each loyalty reward is unlocked at a 60-point milestone, works at any restaurant, and is redeemed only once.
 
 ### Restaurant owner (bearer access token, `RESTAURANT` role)
 
@@ -392,12 +395,14 @@ Customers can open a secure support request from **Account → Support**, option
 
 Run from the repository root (npm workspaces):
 
-| Command | Description |
-|---------|-------------|
-| `npm run dev` | Run API and web concurrently in watch mode |
-| `npm run build` | Build API and web for production |
-| `npm run test` | Run the API test suite |
-| `npm run db:migrate` | Apply database migrations (local / host) |
+| Command              | Description                                        |
+| -------------------- | -------------------------------------------------- |
+| `npm run dev`        | Run API and web concurrently in watch mode         |
+| `npm run build`      | Build API and web for production                   |
+| `npm run test`       | Run the API and browser-component test suites      |
+| `npm run typecheck`  | Type-check the API and web app                     |
+| `npm run lint`       | Run ESLint                                         |
+| `npm run db:migrate` | Apply versioned database migrations (local / host) |
 
 Inside the API container use `npm run db:migrate:prod`.
 
@@ -408,10 +413,10 @@ Before deploying:
 - Set strong, unique values for `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET`
 - Use a managed PostgreSQL instance rather than the bundled container
 - Configure a real SMTP provider in place of Mailpit
-- Place the web and API behind HTTPS, on the same site (for example `app.example.com` and `api.example.com`) so the `SameSite=Strict` refresh cookie is sent. Leave `AUTH_COOKIE_SECURE` unset (secure by default in production)
+- Place the web and API behind HTTPS, on the same site (for example `app.example.com` and `api.example.com`) so the `SameSite=Strict` refresh cookie is sent. Set `VITE_API_URL` to the browser-facing API base and `CSP_API_ORIGIN` to that API's origin (scheme, host, and port only — no `/api` path) before building the web image. Leave `AUTH_COOKIE_SECURE` unset (secure by default in production)
 - Set `API_URL` to the public HTTPS address of the API; image links are built from it
 - Configure Stripe Checkout (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and the webhook endpoint, and HTTPS success/cancel URLs). Do not collect raw card numbers in this service.
-- Configure `APP_URL` with every trusted web origin (comma-separated; the first one is used for links in emails and Stripe redirects), set `TRUST_PROXY=true` only behind a trusted proxy, and use a shared API-gateway or Redis rate limit before running multiple API replicas.
+- Configure `APP_URL` with every trusted web origin (comma-separated; the first one is used for links in emails and Stripe redirects), set `TRUST_PROXY=true` only behind a trusted proxy, and set `REDIS_URL` before running more than one API instance so rate limits are shared. Docker Compose sets `REDIS_URL=redis://redis:6379`.
 - Monitor `/health` for liveness and `/ready` for database readiness. The API emits JSON request logs and shuts down gracefully on `SIGTERM`/`SIGINT`.
 - Use `STORAGE_DRIVER=s3` with a private bucket when running more than one API instance or on hosts with temporary disks; with `local`, back up the uploads volume alongside the database
 

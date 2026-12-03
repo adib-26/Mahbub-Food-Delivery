@@ -79,6 +79,9 @@ type AdminAnalytics = {
     avgDeliveryMinutes: NullableKpiMetric;
     activeRestaurants: KpiMetric;
     unpaidStripeAbandoned: number;
+    refundsPending: number;
+    refundedOrders: number;
+    openDisputes: number;
   };
   series: Array<{
     bucket: string;
@@ -1054,6 +1057,24 @@ export function AuthorityAnalyticsPanel() {
               label="Abandoned Stripe drafts"
               value={String(data.kpis.unpaidStripeAbandoned)}
               note="Unpaid sessions excluded from GMV"
+              compareLabel=""
+            />
+            <KpiCard
+              label="Refunds in progress"
+              value={String(data.kpis.refundsPending)}
+              note="Card refunds Stripe has not confirmed"
+              compareLabel=""
+            />
+            <KpiCard
+              label="Refunded card orders"
+              value={String(data.kpis.refundedOrders)}
+              note="Full and partial refunds in this range"
+              compareLabel=""
+            />
+            <KpiCard
+              label="Open card disputes"
+              value={String(data.kpis.openDisputes)}
+              note="Disputes still waiting on a response or review"
               compareLabel=""
             />
           </div>

@@ -7,7 +7,7 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS is_authority_admin BOOLEAN NOT NULL D
 UPDATE users SET is_authority_admin=true, role='CUSTOMER', updated_at=now() WHERE role='ADMIN';
 CREATE TABLE IF NOT EXISTS auth_tokens (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('VERIFY_EMAIL','RESET_PASSWORD','REFRESH')), expires_at TIMESTAMPTZ NOT NULL, consumed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS auth_tokens_lookup_idx ON auth_tokens(token_hash, type);
-CREATE TABLE IF NOT EXISTS addresses (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, label TEXT NOT NULL, recipient_name TEXT NOT NULL, phone TEXT NOT NULL, line1 TEXT NOT NULL, line2 TEXT, city TEXT NOT NULL, state TEXT, postal_code TEXT NOT NULL, country TEXT NOT NULL DEFAULT 'Malaysia', is_default BOOLEAN NOT NULL DEFAULT false, latitude DOUBLE PRECISION, longitude DOUBLE PRECISION, created_at TIMESTAMPTZ NOT NULL DEFAULT now()); ALTER TABLE addresses ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION; ALTER TABLE addresses ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION; CREATE UNIQUE INDEX IF NOT EXISTS one_default_address ON addresses(user_id) WHERE is_default;
+CREATE TABLE IF NOT EXISTS addresses (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, label TEXT NOT NULL, recipient_name TEXT NOT NULL, phone TEXT NOT NULL, line1 TEXT NOT NULL, line2 TEXT, city TEXT NOT NULL, state TEXT, postal_code TEXT NOT NULL, country TEXT NOT NULL DEFAULT 'Malaysia', is_default BOOLEAN NOT NULL DEFAULT false, latitude DOUBLE PRECISION, longitude DOUBLE PRECISION, created_at TIMESTAMPTZ NOT NULL DEFAULT now()); ALTER TABLE addresses ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION; ALTER TABLE addresses ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION; DO $$ BEGIN ALTER TABLE addresses ADD CONSTRAINT addresses_latitude_check CHECK (latitude IS NULL OR latitude BETWEEN -90 AND 90); EXCEPTION WHEN duplicate_object THEN NULL; END $$; DO $$ BEGIN ALTER TABLE addresses ADD CONSTRAINT addresses_longitude_check CHECK (longitude IS NULL OR longitude BETWEEN -180 AND 180); EXCEPTION WHEN duplicate_object THEN NULL; END $$; CREATE UNIQUE INDEX IF NOT EXISTS one_default_address ON addresses(user_id) WHERE is_default;
 CREATE TABLE IF NOT EXISTS favorites (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, restaurant_id UUID NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(user_id, restaurant_id));
 CREATE TABLE IF NOT EXISTS orders (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), status order_status NOT NULL DEFAULT 'PENDING', total_cents INT NOT NULL CHECK(total_cents >= 0), created_at TIMESTAMPTZ NOT NULL DEFAULT now()); CREATE INDEX IF NOT EXISTS orders_user_created_idx ON orders(user_id, created_at DESC);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'CASH';
@@ -75,6 +75,8 @@ ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS owner_user_id UUID REFERENCES u
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS description TEXT;
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS phone TEXT;
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS address TEXT;
+ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION CHECK(latitude BETWEEN -90 AND 90);
+ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION CHECK(longitude BETWEEN -180 AND 180);
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS logo_url TEXT;
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS banner_url TEXT;
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS business_hours JSONB NOT NULL DEFAULT '{}'::jsonb;
@@ -186,6 +188,8 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS coupon_code TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_address JSONB;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 CREATE INDEX IF NOT EXISTS orders_restaurant_status_idx ON orders(restaurant_id, status, created_at DESC);
+-- Owner analytics and order lists filter one restaurant by time, including the claim cutoff.
+CREATE INDEX IF NOT EXISTS orders_restaurant_created_idx ON orders(restaurant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS orders_rider_status_idx ON orders(rider_user_id, status, created_at DESC);
 -- Keeps the global dispatch queue fast as the number of delivered orders grows.
 CREATE INDEX IF NOT EXISTS orders_dispatch_ready_idx ON orders(updated_at ASC)
@@ -594,3 +598,50 @@ ON CONFLICT (id) DO NOTHING;
 INSERT INTO menu_item_discounts(menu_item_id, discount_type, value, is_active) VALUES
   ('bbbbbbbb-bbbb-4bbb-8bbb-000000000009','PERCENTAGE',10,true)
 ON CONFLICT (menu_item_id) DO NOTHING;
+
+-- Each promotional coupon is once per customer unless a coupon sets a higher limit.
+-- A null max_redemptions means there is no overall cap.
+ALTER TABLE coupons ADD COLUMN IF NOT EXISTS per_customer_limit INT NOT NULL DEFAULT 1;
+ALTER TABLE coupons ADD COLUMN IF NOT EXISTS max_redemptions INT;
+DO $$ BEGIN ALTER TABLE coupons ADD CONSTRAINT coupons_per_customer_limit_check CHECK (per_customer_limit >= 1); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE coupons ADD CONSTRAINT coupons_max_redemptions_check CHECK (max_redemptions IS NULL OR max_redemptions >= 1); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE TABLE IF NOT EXISTS coupon_redemptions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  coupon_code CITEXT NOT NULL REFERENCES coupons(code) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  order_id UUID NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+  redeemed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS coupon_redemptions_code_user_idx ON coupon_redemptions(coupon_code, user_id);
+INSERT INTO coupon_redemptions(coupon_code, user_id, order_id)
+SELECT o.coupon_code, o.user_id, o.id
+FROM orders o
+JOIN coupons c ON c.code = o.coupon_code
+WHERE o.status <> 'CANCELLED'
+ON CONFLICT (order_id) DO NOTHING;
+
+-- Existing accounts stay usable. Accounts created after this migration must verify their email.
+CREATE TABLE IF NOT EXISTS schema_flags (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now());
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_flags WHERE name = 'grandfather_email_verified') THEN
+    UPDATE users SET email_verified_at = COALESCE(email_verified_at, created_at) WHERE email_verified_at IS NULL;
+    INSERT INTO schema_flags(name) VALUES ('grandfather_email_verified');
+  END IF;
+END $$;
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_verified_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS whatsapp_verification_codes (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  phone TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS whatsapp_verification_codes_user_idx ON whatsapp_verification_codes(user_id, created_at DESC);
+
+-- Existing restaurants stay visible. New and newly claimed restaurants wait for approval.
+ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS listing_status TEXT NOT NULL DEFAULT 'APPROVED';
+DO $$ BEGIN ALTER TABLE restaurants ADD CONSTRAINT restaurants_listing_status_check CHECK (listing_status IN ('PENDING','APPROVED','REJECTED')); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE INDEX IF NOT EXISTS restaurants_listing_status_idx ON restaurants(listing_status, name);

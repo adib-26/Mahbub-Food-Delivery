@@ -10,7 +10,10 @@ export const SESSION_ENDED_EVENT = 'mahbub:session-ended';
 export type SessionEndReason = 'expired' | 'signed-out-elsewhere';
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
     super(message);
     this.name = 'ApiError';
   }

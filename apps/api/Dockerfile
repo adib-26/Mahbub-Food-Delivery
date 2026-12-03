@@ -10,7 +10,7 @@ COPY apps/web/package.json apps/web/
 RUN npm ci --workspace apps/api --include-workspace-root=false
 COPY apps/api/tsconfig.json apps/api/
 COPY apps/api/src apps/api/src
-RUN npm run build --workspace apps/api && cp apps/api/src/db/schema.sql apps/api/dist/db/schema.sql
+RUN npm run build --workspace apps/api && cp -r apps/api/src/db/migrations apps/api/dist/db/migrations
 
 FROM node:22-alpine
 ENV NODE_ENV=production

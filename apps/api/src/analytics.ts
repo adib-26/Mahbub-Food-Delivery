@@ -90,6 +90,9 @@ export type AdminAnalytics = {
     avgDeliveryMinutes: NullableKpiMetric;
     activeRestaurants: KpiMetric;
     unpaidStripeAbandoned: number;
+    refundsPending: number;
+    refundedOrders: number;
+    openDisputes: number;
   };
   series: Array<{
     bucket: string;
@@ -212,10 +215,7 @@ export function toCsvCell(value: string | number | boolean | null | undefined): 
   return text;
 }
 
-export function buildCsv(
-  headers: string[],
-  rows: Array<Array<string | number | boolean | null | undefined>>,
-): string {
+export function buildCsv(headers: string[], rows: Array<Array<string | number | boolean | null | undefined>>): string {
   const lines = [headers.map(toCsvCell).join(',')];
   for (const row of rows) {
     lines.push(row.map(toCsvCell).join(','));
@@ -232,24 +232,42 @@ export function formatOwnerAnalyticsCsv(data: OwnerAnalytics): string {
 
   sections.push(
     buildCsv(
-      ['Restaurant', 'City', 'Status', 'Range', 'Generated At', 'Gross Revenue (RM)', 'Delivered Revenue (RM)', 'Eligible Orders', 'AOV (RM)', 'Completion Rate', 'Cancellation Rate', 'Avg Prep (min)', 'Total Discounts (RM)', 'Avg Rating', 'Review Count'],
-      [[
-        data.restaurant.name,
-        data.restaurant.city,
-        data.restaurant.status,
-        data.range,
-        data.generatedAt,
-        centsToRm(data.kpis.grossRevenueCents.value),
-        centsToRm(data.kpis.deliveredRevenueCents.value),
-        data.kpis.eligibleOrders.value,
-        centsToRm(data.kpis.averageOrderValueCents.value),
-        `${data.kpis.completionRatePercent.value}%`,
-        `${data.kpis.cancellationRatePercent.value}%`,
-        data.kpis.avgPrepMinutes.value ?? '',
-        centsToRm(data.kpis.totalDiscountCents.value),
-        data.reviews.averageRating ?? '',
-        data.reviews.reviewCount,
-      ]],
+      [
+        'Restaurant',
+        'City',
+        'Status',
+        'Range',
+        'Generated At',
+        'Gross Revenue (RM)',
+        'Delivered Revenue (RM)',
+        'Eligible Orders',
+        'AOV (RM)',
+        'Completion Rate',
+        'Cancellation Rate',
+        'Avg Prep (min)',
+        'Total Discounts (RM)',
+        'Avg Rating',
+        'Review Count',
+      ],
+      [
+        [
+          data.restaurant.name,
+          data.restaurant.city,
+          data.restaurant.status,
+          data.range,
+          data.generatedAt,
+          centsToRm(data.kpis.grossRevenueCents.value),
+          centsToRm(data.kpis.deliveredRevenueCents.value),
+          data.kpis.eligibleOrders.value,
+          centsToRm(data.kpis.averageOrderValueCents.value),
+          `${data.kpis.completionRatePercent.value}%`,
+          `${data.kpis.cancellationRatePercent.value}%`,
+          data.kpis.avgPrepMinutes.value ?? '',
+          centsToRm(data.kpis.totalDiscountCents.value),
+          data.reviews.averageRating ?? '',
+          data.reviews.reviewCount,
+        ],
+      ],
     ),
   );
 
@@ -281,20 +299,40 @@ export function formatAdminAnalyticsCsv(data: AdminAnalytics): string {
 
   sections.push(
     buildCsv(
-      ['Range', 'Generated At', 'Platform GMV (RM)', 'Delivered GMV (RM)', 'Eligible Orders', 'AOV (RM)', 'Completion Rate', 'Cancellation Rate', 'Avg Delivery (min)', 'Active Restaurants', 'Unpaid Stripe Abandoned'],
-      [[
-        data.range,
-        data.generatedAt,
-        centsToRm(data.kpis.gmvCents.value),
-        centsToRm(data.kpis.deliveredGmvCents.value),
-        data.kpis.eligibleOrders.value,
-        centsToRm(data.kpis.averageOrderValueCents.value),
-        `${data.kpis.completionRatePercent.value}%`,
-        `${data.kpis.cancellationRatePercent.value}%`,
-        data.kpis.avgDeliveryMinutes.value ?? '',
-        data.kpis.activeRestaurants.value,
-        data.kpis.unpaidStripeAbandoned,
-      ]],
+      [
+        'Range',
+        'Generated At',
+        'Platform GMV (RM)',
+        'Delivered GMV (RM)',
+        'Eligible Orders',
+        'AOV (RM)',
+        'Completion Rate',
+        'Cancellation Rate',
+        'Avg Delivery (min)',
+        'Active Restaurants',
+        'Unpaid Stripe Abandoned',
+        'Refunds Pending',
+        'Refunded Orders',
+        'Open Card Disputes',
+      ],
+      [
+        [
+          data.range,
+          data.generatedAt,
+          centsToRm(data.kpis.gmvCents.value),
+          centsToRm(data.kpis.deliveredGmvCents.value),
+          data.kpis.eligibleOrders.value,
+          centsToRm(data.kpis.averageOrderValueCents.value),
+          `${data.kpis.completionRatePercent.value}%`,
+          `${data.kpis.cancellationRatePercent.value}%`,
+          data.kpis.avgDeliveryMinutes.value ?? '',
+          data.kpis.activeRestaurants.value,
+          data.kpis.unpaidStripeAbandoned,
+          data.kpis.refundsPending,
+          data.kpis.refundedOrders,
+          data.kpis.openDisputes,
+        ],
+      ],
     ),
   );
 
@@ -328,7 +366,9 @@ export function formatAdminAnalyticsCsv(data: AdminAnalytics): string {
   return sections.join('\r\n\r\n');
 }
 
-const ELIGIBLE_ORDER_SQL = `(o.payment_method <> 'STRIPE' OR o.payment_status IN ('PAID','REFUND_PENDING','REFUNDED'))`;
+const ELIGIBLE_ORDER_SQL = `(o.payment_method <> 'STRIPE' OR o.payment_status IN ('PAID','REFUND_PENDING','REFUNDED','PARTIALLY_REFUNDED'))`;
+// Claiming a restaurant must not reveal the previous owner's orders, matching the order list.
+const OWNER_VISIBLE_ORDER_SQL = `o.created_at >= (SELECT COALESCE(owner_assigned_at, created_at) FROM restaurants WHERE id = o.restaurant_id)`;
 
 function toInt(value: unknown): number {
   const num = Number(value ?? 0);
@@ -367,7 +407,9 @@ function buildNullableKpi(current: number | null, previous: number | null): Null
   };
 }
 
-function normalizeStatusFunnel(rows: Array<{ status?: unknown; count?: unknown }>): Array<{ status: OrderStatus; count: number }> {
+function normalizeStatusFunnel(
+  rows: Array<{ status?: unknown; count?: unknown }>,
+): Array<{ status: OrderStatus; count: number }> {
   const map = new Map<string, number>();
   for (const row of rows) {
     if (typeof row.status === 'string') map.set(row.status, toInt(row.count));
@@ -444,7 +486,7 @@ export async function getOwnerAnalytics(
          COALESCE(SUM(o.discount_cents) FILTER (WHERE o.status <> 'CANCELLED' AND ($2::timestamptz IS NULL OR o.created_at >= $2) AND o.created_at <= $3), 0)::bigint AS cur_discount_cents,
          COALESCE(SUM(o.discount_cents) FILTER (WHERE o.status <> 'CANCELLED' AND $4::timestamptz IS NOT NULL AND o.created_at >= $4 AND o.created_at < $5), 0)::bigint AS prev_discount_cents
        FROM orders o
-       WHERE o.restaurant_id = $1 AND ${ELIGIBLE_ORDER_SQL}`,
+       WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL} AND ${ELIGIBLE_ORDER_SQL}`,
       [restaurantId, curStart, curEnd, prevStart, prevEnd],
     ),
     db.query(
@@ -457,7 +499,7 @@ export async function getOwnerAnalytics(
            )) / 60.0 AS prep_mins
          FROM orders o
          JOIN order_status_events e ON e.order_id = o.id
-         WHERE o.restaurant_id = $1
+         WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL}
            AND o.status <> 'CANCELLED'
            AND ${ELIGIBLE_ORDER_SQL}
            AND ($4::timestamptz IS NULL OR o.created_at >= $4)
@@ -476,6 +518,7 @@ export async function getOwnerAnalytics(
        FROM reviews
        WHERE restaurant_id = $1
          AND target_type = 'RESTAURANT'
+         AND created_at >= (SELECT COALESCE(owner_assigned_at, created_at) FROM restaurants WHERE id = $1)
          AND ($2::timestamptz IS NULL OR created_at >= $2)
          AND created_at <= $3`,
       [restaurantId, curStart, curEnd],
@@ -489,7 +532,7 @@ export async function getOwnerAnalytics(
              COUNT(*)::int AS order_count,
              COUNT(*) FILTER (WHERE o.status = 'CANCELLED')::int AS cancelled_count
            FROM orders o
-           WHERE o.restaurant_id = $1
+           WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL}
              AND ${ELIGIBLE_ORDER_SQL}
              AND o.created_at >= $2
              AND o.created_at <= $3
@@ -501,7 +544,7 @@ export async function getOwnerAnalytics(
           `WITH bounds AS (
              SELECT MIN(o.created_at) AS min_at, MAX(o.created_at) AS max_at
              FROM orders o
-             WHERE o.restaurant_id = $1 AND ${ELIGIBLE_ORDER_SQL} AND o.created_at <= $2
+             WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL} AND ${ELIGIBLE_ORDER_SQL} AND o.created_at <= $2
            ),
            gran AS (
              SELECT CASE
@@ -518,7 +561,7 @@ export async function getOwnerAnalytics(
              COUNT(*)::int AS order_count,
              COUNT(*) FILTER (WHERE o.status = 'CANCELLED')::int AS cancelled_count
            FROM orders o
-           WHERE o.restaurant_id = $1 AND ${ELIGIBLE_ORDER_SQL} AND o.created_at <= $2
+           WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL} AND ${ELIGIBLE_ORDER_SQL} AND o.created_at <= $2
            GROUP BY 1
            ORDER BY 1`,
           [restaurantId, curEnd],
@@ -526,7 +569,7 @@ export async function getOwnerAnalytics(
     db.query(
       `SELECT o.status, COUNT(*)::int AS count
        FROM orders o
-       WHERE o.restaurant_id = $1
+       WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL}
          AND ${ELIGIBLE_ORDER_SQL}
          AND ($2::timestamptz IS NULL OR o.created_at >= $2)
          AND o.created_at <= $3
@@ -536,7 +579,7 @@ export async function getOwnerAnalytics(
     db.query(
       `SELECT o.payment_method AS method, COUNT(*)::int AS order_count, COALESCE(SUM(o.total_cents), 0)::bigint AS revenue_cents
        FROM orders o
-       WHERE o.restaurant_id = $1
+       WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL}
          AND o.status <> 'CANCELLED'
          AND ${ELIGIBLE_ORDER_SQL}
          AND ($2::timestamptz IS NULL OR o.created_at >= $2)
@@ -552,7 +595,7 @@ export async function getOwnerAnalytics(
          COALESCE(SUM(oi.line_total_cents), 0)::bigint AS revenue_cents
        FROM order_items oi
        JOIN orders o ON o.id = oi.order_id
-       WHERE o.restaurant_id = $1
+       WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL}
          AND o.status <> 'CANCELLED'
          AND ${ELIGIBLE_ORDER_SQL}
          AND ($2::timestamptz IS NULL OR o.created_at >= $2)
@@ -567,7 +610,7 @@ export async function getOwnerAnalytics(
          COUNT(*) FILTER (WHERE o.coupon_code IS NOT NULL OR o.discount_cents > 0)::int AS orders_with_coupon,
          COALESCE(SUM(o.discount_cents), 0)::bigint AS total_discount_cents
        FROM orders o
-       WHERE o.restaurant_id = $1
+       WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL}
          AND o.status <> 'CANCELLED'
          AND ${ELIGIBLE_ORDER_SQL}
          AND ($2::timestamptz IS NULL OR o.created_at >= $2)
@@ -577,7 +620,7 @@ export async function getOwnerAnalytics(
     db.query(
       `SELECT UPPER(o.coupon_code) AS code, COUNT(*)::int AS uses, COALESCE(SUM(o.discount_cents), 0)::bigint AS discount_cents
        FROM orders o
-       WHERE o.restaurant_id = $1
+       WHERE o.restaurant_id = $1 AND ${OWNER_VISIBLE_ORDER_SQL}
          AND o.status <> 'CANCELLED'
          AND ${ELIGIBLE_ORDER_SQL}
          AND o.coupon_code IS NOT NULL
@@ -720,7 +763,10 @@ export async function getAdminAnalytics(
          COUNT(*) FILTER (WHERE ${ELIGIBLE_ORDER_SQL} AND o.status = 'CANCELLED' AND $3::timestamptz IS NOT NULL AND o.created_at >= $3 AND o.created_at < $4)::int AS prev_cancelled,
          COUNT(DISTINCT o.restaurant_id) FILTER (WHERE ${ELIGIBLE_ORDER_SQL} AND o.status <> 'CANCELLED' AND ($1::timestamptz IS NULL OR o.created_at >= $1) AND o.created_at <= $2)::int AS cur_active_restaurants,
          COUNT(DISTINCT o.restaurant_id) FILTER (WHERE ${ELIGIBLE_ORDER_SQL} AND o.status <> 'CANCELLED' AND $3::timestamptz IS NOT NULL AND o.created_at >= $3 AND o.created_at < $4)::int AS prev_active_restaurants,
-         COUNT(*) FILTER (WHERE o.payment_method = 'STRIPE' AND o.payment_status = 'UNPAID' AND ($1::timestamptz IS NULL OR o.created_at >= $1) AND o.created_at <= $2)::int AS unpaid_abandoned
+         COUNT(*) FILTER (WHERE o.payment_method = 'STRIPE' AND o.payment_status = 'UNPAID' AND ($1::timestamptz IS NULL OR o.created_at >= $1) AND o.created_at <= $2)::int AS unpaid_abandoned,
+         COUNT(*) FILTER (WHERE o.payment_status = 'REFUND_PENDING' AND ($1::timestamptz IS NULL OR o.created_at >= $1) AND o.created_at <= $2)::int AS refunds_pending,
+         COUNT(*) FILTER (WHERE o.payment_status IN ('REFUNDED','PARTIALLY_REFUNDED') AND ($1::timestamptz IS NULL OR o.created_at >= $1) AND o.created_at <= $2)::int AS refunded_orders,
+         COUNT(*) FILTER (WHERE o.stripe_dispute_status IN ('needs_response','warning_needs_response','under_review','warning_under_review') AND ($1::timestamptz IS NULL OR o.created_at >= $1) AND o.created_at <= $2)::int AS open_disputes
        FROM orders o`,
       [curStart, curEnd, prevStart, prevEnd],
     ),
@@ -971,6 +1017,9 @@ export async function getAdminAnalytics(
       avgDeliveryMinutes: buildNullableKpi(curDeliveryMins, prevDeliveryMins),
       activeRestaurants: buildKpi(curActiveRestaurants, prevActiveRestaurants),
       unpaidStripeAbandoned: toInt(s.unpaid_abandoned),
+      refundsPending: toInt(s.refunds_pending),
+      refundedOrders: toInt(s.refunded_orders),
+      openDisputes: toInt(s.open_disputes),
     },
     series,
     statusFunnel: normalizeStatusFunnel(funnelResult.rows),

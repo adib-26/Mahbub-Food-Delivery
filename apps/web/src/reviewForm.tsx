@@ -49,7 +49,11 @@ export function ReviewForm({ orderId, target, targetName, onDone, onCancel }: Re
         <p className="font-black">Rate {subject}</p>
         <p className="mt-1 text-xs text-slate-500">Your feedback helps improve future orders.</p>
       </div>
-      {error && <p className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">{error}</p>}
+      {error && (
+        <p className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">
+          {error}
+        </p>
+      )}
       <div className="mb-3 flex items-center gap-1" role="radiogroup" aria-label={`Rate ${subject}`}>
         {[1, 2, 3, 4, 5].map((value) => (
           <button

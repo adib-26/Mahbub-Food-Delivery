@@ -1,0 +1,24 @@
+node_modules
+dist
+coverage
+package-lock.json
+venv
+apps/api/src/db/migrations
+
+# Split from the original large modules. They keep that layout until a formatting pass of their own.
+apps/api/src/routeContext.ts
+apps/api/src/sessionRoutes.ts
+apps/api/src/ownerRoutes.ts
+apps/api/src/customerRoutes.ts
+apps/api/src/riderRoutes.ts
+apps/api/src/adminRoutes.ts
+apps/api/src/engagementRoutes.ts
+apps/api/src/storage.ts
+apps/web/src/account.tsx
+apps/web/src/analytics.tsx
+apps/web/src/authScreens.tsx
+apps/web/src/authorityWorkspace.tsx
+apps/web/src/customerWorkspace.tsx
+apps/web/src/notifications.tsx
+apps/web/src/ownerWorkspace.tsx
+apps/web/src/riderWorkspace.tsx

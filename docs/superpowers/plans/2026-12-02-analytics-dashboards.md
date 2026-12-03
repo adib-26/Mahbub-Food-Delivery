@@ -24,10 +24,12 @@
 ### Task 1: Add Analytics Database Indexes
 
 **Files:**
+
 - Modify: `apps/api/src/db/schema.sql:176-182`
 - Modify: `apps/api/src/db/schema.sql:359-362`
 
 **Interfaces:**
+
 - Consumes: Existing `orders(created_at)` and `order_status_events(order_id, status, created_at)` tables in `apps/api/src/db/schema.sql`.
 - Produces: Idempotent indexes `orders_created_at_idx` and `order_status_events_status_time_idx` used by analytics aggregations.
 
@@ -64,10 +66,12 @@ git commit -m "db: add indexes for order and status-event analytics queries" -- 
 ### Task 2: Analytics Pure Helpers, Window Math, Trend Math & CSV Formatter (TDD)
 
 **Files:**
+
 - Create: `apps/api/src/analytics.test.ts`
 - Create: `apps/api/src/analytics.ts`
 
 **Interfaces:**
+
 - Consumes: `zod` (`z`).
 - Produces (exported from `apps/api/src/analytics.ts`):
   - Types: `AnalyticsRange`, `OrderStatus`, `KpiMetric`, `NullableKpiMetric`, `OwnerAnalytics`, `AdminAnalytics`, `AnalyticsWindow`, `Queryable`.
@@ -189,7 +193,12 @@ describe('CSV serialization and formula-injection defense', () => {
     const ownerPayload: OwnerAnalytics = {
       range: '7d',
       generatedAt: '2026-12-02T14:30:00.000Z',
-      restaurant: { id: '11111111-1111-4111-8111-111111111111', name: 'Mahbub Bistro', city: 'Kuala Lumpur', status: 'OPEN' },
+      restaurant: {
+        id: '11111111-1111-4111-8111-111111111111',
+        name: 'Mahbub Bistro',
+        city: 'Kuala Lumpur',
+        status: 'OPEN',
+      },
       kpis: {
         grossRevenueCents: { value: 4500, previous: 3000, deltaPercent: 50 },
         deliveredRevenueCents: { value: 4500, previous: 3000, deltaPercent: 50 },
@@ -201,11 +210,17 @@ describe('CSV serialization and formula-injection defense', () => {
         totalDiscountCents: { value: 200, previous: 0, deltaPercent: null },
       },
       reviews: { averageRating: 4.8, reviewCount: 5 },
-      series: [{ bucket: '2026-12-02', revenueCents: 4500, deliveredRevenueCents: 4500, orderCount: 3, cancelledCount: 0 }],
+      series: [
+        { bucket: '2026-12-02', revenueCents: 4500, deliveredRevenueCents: 4500, orderCount: 3, cancelledCount: 0 },
+      ],
       statusFunnel: [{ status: 'DELIVERED', count: 3 }],
       paymentBreakdown: [{ method: 'STRIPE', orderCount: 3, revenueCents: 4500 }],
       topItems: [{ menuItemId: null, itemName: '=Nasi Lemak', quantitySold: 3, revenueCents: 4500 }],
-      couponImpact: { ordersWithCoupon: 1, totalDiscountCents: 200, topCoupons: [{ code: 'WELCOME10', uses: 1, discountCents: 200 }] },
+      couponImpact: {
+        ordersWithCoupon: 1,
+        totalDiscountCents: 200,
+        topCoupons: [{ code: 'WELCOME10', uses: 1, discountCents: 200 }],
+      },
     };
     const ownerCsv = formatOwnerAnalyticsCsv(ownerPayload);
     expect(ownerCsv).toContain('Mahbub Bistro');
@@ -482,10 +497,7 @@ export function toCsvCell(value: string | number | boolean | null | undefined): 
   return text;
 }
 
-export function buildCsv(
-  headers: string[],
-  rows: Array<Array<string | number | boolean | null | undefined>>,
-): string {
+export function buildCsv(headers: string[], rows: Array<Array<string | number | boolean | null | undefined>>): string {
   const lines = [headers.map(toCsvCell).join(',')];
   for (const row of rows) {
     lines.push(row.map(toCsvCell).join(','));
@@ -502,24 +514,42 @@ export function formatOwnerAnalyticsCsv(data: OwnerAnalytics): string {
 
   sections.push(
     buildCsv(
-      ['Restaurant', 'City', 'Status', 'Range', 'Generated At', 'Gross Revenue (RM)', 'Delivered Revenue (RM)', 'Eligible Orders', 'AOV (RM)', 'Completion Rate', 'Cancellation Rate', 'Avg Prep (min)', 'Total Discounts (RM)', 'Avg Rating', 'Review Count'],
-      [[
-        data.restaurant.name,
-        data.restaurant.city,
-        data.restaurant.status,
-        data.range,
-        data.generatedAt,
-        centsToRm(data.kpis.grossRevenueCents.value),
-        centsToRm(data.kpis.deliveredRevenueCents.value),
-        data.kpis.eligibleOrders.value,
-        centsToRm(data.kpis.averageOrderValueCents.value),
-        `${data.kpis.completionRatePercent.value}%`,
-        `${data.kpis.cancellationRatePercent.value}%`,
-        data.kpis.avgPrepMinutes.value ?? '',
-        centsToRm(data.kpis.totalDiscountCents.value),
-        data.reviews.averageRating ?? '',
-        data.reviews.reviewCount,
-      ]],
+      [
+        'Restaurant',
+        'City',
+        'Status',
+        'Range',
+        'Generated At',
+        'Gross Revenue (RM)',
+        'Delivered Revenue (RM)',
+        'Eligible Orders',
+        'AOV (RM)',
+        'Completion Rate',
+        'Cancellation Rate',
+        'Avg Prep (min)',
+        'Total Discounts (RM)',
+        'Avg Rating',
+        'Review Count',
+      ],
+      [
+        [
+          data.restaurant.name,
+          data.restaurant.city,
+          data.restaurant.status,
+          data.range,
+          data.generatedAt,
+          centsToRm(data.kpis.grossRevenueCents.value),
+          centsToRm(data.kpis.deliveredRevenueCents.value),
+          data.kpis.eligibleOrders.value,
+          centsToRm(data.kpis.averageOrderValueCents.value),
+          `${data.kpis.completionRatePercent.value}%`,
+          `${data.kpis.cancellationRatePercent.value}%`,
+          data.kpis.avgPrepMinutes.value ?? '',
+          centsToRm(data.kpis.totalDiscountCents.value),
+          data.reviews.averageRating ?? '',
+          data.reviews.reviewCount,
+        ],
+      ],
     ),
   );
 
@@ -551,20 +581,34 @@ export function formatAdminAnalyticsCsv(data: AdminAnalytics): string {
 
   sections.push(
     buildCsv(
-      ['Range', 'Generated At', 'Platform GMV (RM)', 'Delivered GMV (RM)', 'Eligible Orders', 'AOV (RM)', 'Completion Rate', 'Cancellation Rate', 'Avg Delivery (min)', 'Active Restaurants', 'Unpaid Stripe Abandoned'],
-      [[
-        data.range,
-        data.generatedAt,
-        centsToRm(data.kpis.gmvCents.value),
-        centsToRm(data.kpis.deliveredGmvCents.value),
-        data.kpis.eligibleOrders.value,
-        centsToRm(data.kpis.averageOrderValueCents.value),
-        `${data.kpis.completionRatePercent.value}%`,
-        `${data.kpis.cancellationRatePercent.value}%`,
-        data.kpis.avgDeliveryMinutes.value ?? '',
-        data.kpis.activeRestaurants.value,
-        data.kpis.unpaidStripeAbandoned,
-      ]],
+      [
+        'Range',
+        'Generated At',
+        'Platform GMV (RM)',
+        'Delivered GMV (RM)',
+        'Eligible Orders',
+        'AOV (RM)',
+        'Completion Rate',
+        'Cancellation Rate',
+        'Avg Delivery (min)',
+        'Active Restaurants',
+        'Unpaid Stripe Abandoned',
+      ],
+      [
+        [
+          data.range,
+          data.generatedAt,
+          centsToRm(data.kpis.gmvCents.value),
+          centsToRm(data.kpis.deliveredGmvCents.value),
+          data.kpis.eligibleOrders.value,
+          centsToRm(data.kpis.averageOrderValueCents.value),
+          `${data.kpis.completionRatePercent.value}%`,
+          `${data.kpis.cancellationRatePercent.value}%`,
+          data.kpis.avgDeliveryMinutes.value ?? '',
+          data.kpis.activeRestaurants.value,
+          data.kpis.unpaidStripeAbandoned,
+        ],
+      ],
     ),
   );
 
@@ -616,11 +660,13 @@ git commit -m "feat(api): add analytics window, delta, series, and CSV helpers w
 ### Task 3: PostgreSQL Analytics Queries & API Routes (TDD)
 
 **Files:**
+
 - Modify: `apps/api/src/analytics.test.ts`
 - Modify: `apps/api/src/analytics.ts`
 - Modify: `apps/api/src/routes.ts:1-20`, `apps/api/src/routes.ts:2310-2315`, `apps/api/src/routes.ts:3260-3268`
 
 **Interfaces:**
+
 - Consumes: `Queryable`, `resolveAnalyticsWindow`, `calculateDeltaPercent`, `fillDailySeries`, `ORDER_STATUSES`, `formatOwnerAnalyticsCsv`, `formatAdminAnalyticsCsv` from `apps/api/src/analytics.ts`; `auth`, `pool`, `ownedRestaurantId`, `isAdmin`, `restaurantIdQuerySchema` in `apps/api/src/routes.ts`.
 - Produces:
   - `getOwnerAnalytics(db: Queryable, restaurantId: string, range: AnalyticsRange, now?: Date): Promise<OwnerAnalytics | null>`
@@ -652,19 +698,39 @@ describe('getOwnerAnalytics', () => {
   it('normalizes all 7 order statuses, both payment methods, deltas, and zero-filled daily buckets', async () => {
     const responses: Array<Record<string, unknown>[]> = [
       [{ id: '11111111-1111-4111-8111-111111111111', name: 'Mahbub Bistro', city: 'Kuala Lumpur', status: 'OPEN' }],
-      [{
-        cur_gross_cents: 6000, prev_gross_cents: 3000,
-        cur_delivered_cents: 4000, prev_delivered_cents: 3000,
-        cur_eligible: 3, prev_eligible: 2,
-        cur_non_cancelled: 2, prev_non_cancelled: 2,
-        cur_delivered: 2, prev_delivered: 2,
-        cur_cancelled: 1, prev_cancelled: 0,
-        cur_discount_cents: 500, prev_discount_cents: 250,
-      }],
+      [
+        {
+          cur_gross_cents: 6000,
+          prev_gross_cents: 3000,
+          cur_delivered_cents: 4000,
+          prev_delivered_cents: 3000,
+          cur_eligible: 3,
+          prev_eligible: 2,
+          cur_non_cancelled: 2,
+          prev_non_cancelled: 2,
+          cur_delivered: 2,
+          prev_delivered: 2,
+          cur_cancelled: 1,
+          prev_cancelled: 0,
+          cur_discount_cents: 500,
+          prev_discount_cents: 250,
+        },
+      ],
       [{ cur_avg_prep_mins: 12.4, prev_avg_prep_mins: 15.5 }],
       [{ average_rating: 4.7, review_count: 11 }],
-      [{ bucket: '2026-12-02', revenue_cents: 6000, delivered_revenue_cents: 4000, order_count: 3, cancelled_count: 1 }],
-      [{ status: 'DELIVERED', count: 2 }, { status: 'CANCELLED', count: 1 }],
+      [
+        {
+          bucket: '2026-12-02',
+          revenue_cents: 6000,
+          delivered_revenue_cents: 4000,
+          order_count: 3,
+          cancelled_count: 1,
+        },
+      ],
+      [
+        { status: 'DELIVERED', count: 2 },
+        { status: 'CANCELLED', count: 1 },
+      ],
       [{ method: 'STRIPE', order_count: 2, revenue_cents: 6000 }],
       [{ menu_item_id: 'm1', item_name: 'Nasi Lemak', quantity_sold: 4, revenue_cents: 4800 }],
       [{ orders_with_coupon: 1, total_discount_cents: 500 }],
@@ -690,8 +756,20 @@ describe('getOwnerAnalytics', () => {
     expect(result!.kpis.completionRatePercent).toEqual({ value: 66.7, previous: 100, deltaPercent: -33.3 });
     expect(result!.kpis.avgPrepMinutes).toEqual({ value: 12.4, previous: 15.5, deltaPercent: -20 });
     expect(result!.series).toHaveLength(7);
-    expect(result!.series[0]).toEqual({ bucket: '2026-11-26', revenueCents: 0, deliveredRevenueCents: 0, orderCount: 0, cancelledCount: 0 });
-    expect(result!.series[6]).toEqual({ bucket: '2026-12-02', revenueCents: 6000, deliveredRevenueCents: 4000, orderCount: 3, cancelledCount: 1 });
+    expect(result!.series[0]).toEqual({
+      bucket: '2026-11-26',
+      revenueCents: 0,
+      deliveredRevenueCents: 0,
+      orderCount: 0,
+      cancelledCount: 0,
+    });
+    expect(result!.series[6]).toEqual({
+      bucket: '2026-12-02',
+      revenueCents: 6000,
+      deliveredRevenueCents: 4000,
+      orderCount: 3,
+      cancelledCount: 1,
+    });
     expect(result!.statusFunnel).toHaveLength(7);
     expect(result!.statusFunnel.find((s) => s.status === 'PENDING')?.count).toBe(0);
     expect(result!.statusFunnel.find((s) => s.status === 'DELIVERED')?.count).toBe(2);
@@ -705,33 +783,60 @@ describe('getOwnerAnalytics', () => {
 describe('getAdminAnalytics', () => {
   it('aggregates platform KPIs, rider ops, payouts, and support health with full status coverage', async () => {
     const responses: Array<Record<string, unknown>[]> = [
-      [{
-        cur_gmv_cents: 25000, prev_gmv_cents: 20000,
-        cur_delivered_cents: 22000, prev_delivered_cents: 18000,
-        cur_eligible: 10, prev_eligible: 8,
-        cur_non_cancelled: 9, prev_non_cancelled: 8,
-        cur_delivered: 8, prev_delivered: 7,
-        cur_cancelled: 1, prev_cancelled: 0,
-        cur_active_restaurants: 3, prev_active_restaurants: 2,
-        unpaid_abandoned: 2,
-      }],
+      [
+        {
+          cur_gmv_cents: 25000,
+          prev_gmv_cents: 20000,
+          cur_delivered_cents: 22000,
+          prev_delivered_cents: 18000,
+          cur_eligible: 10,
+          prev_eligible: 8,
+          cur_non_cancelled: 9,
+          prev_non_cancelled: 8,
+          cur_delivered: 8,
+          prev_delivered: 7,
+          cur_cancelled: 1,
+          prev_cancelled: 0,
+          cur_active_restaurants: 3,
+          prev_active_restaurants: 2,
+          unpaid_abandoned: 2,
+        },
+      ],
       [{ cur_avg_delivery_mins: 19.5, prev_avg_delivery_mins: 22.0 }],
       [{ bucket: '2026-12-02', gmv_cents: 25000, order_count: 10, rider_earnings_cents: 3200 }],
-      [{ status: 'DELIVERED', count: 8 }, { status: 'PREPARING', count: 1 }, { status: 'CANCELLED', count: 1 }],
-      [{ method: 'CASH', order_count: 4, revenue_cents: 9000 }, { method: 'STRIPE', order_count: 5, revenue_cents: 16000 }],
-      [{
-        restaurant_id: '11111111-1111-4111-8111-111111111111',
-        restaurant_name: 'Mahbub Bistro',
-        city: 'Kuala Lumpur',
-        order_count: 6,
-        delivered_count: 5,
-        gmv_cents: 15000,
-        average_rating: 4.9,
-      }],
-      [{ verification_status: 'PENDING', count: 2 }, { verification_status: 'APPROVED', count: 5 }],
-      [{ availability_status: 'ONLINE', count: 3 }, { availability_status: 'ON_DELIVERY', count: 1 }],
+      [
+        { status: 'DELIVERED', count: 8 },
+        { status: 'PREPARING', count: 1 },
+        { status: 'CANCELLED', count: 1 },
+      ],
+      [
+        { method: 'CASH', order_count: 4, revenue_cents: 9000 },
+        { method: 'STRIPE', order_count: 5, revenue_cents: 16000 },
+      ],
+      [
+        {
+          restaurant_id: '11111111-1111-4111-8111-111111111111',
+          restaurant_name: 'Mahbub Bistro',
+          city: 'Kuala Lumpur',
+          order_count: 6,
+          delivered_count: 5,
+          gmv_cents: 15000,
+          average_rating: 4.9,
+        },
+      ],
+      [
+        { verification_status: 'PENDING', count: 2 },
+        { verification_status: 'APPROVED', count: 5 },
+      ],
+      [
+        { availability_status: 'ONLINE', count: 3 },
+        { availability_status: 'ON_DELIVERY', count: 1 },
+      ],
       [{ pending_cents: 1200, approved_cents: 800, paid_cents: 4500, void_cents: 0 }],
-      [{ status: 'OPEN', count: 3 }, { status: 'RESOLVED', count: 5 }],
+      [
+        { status: 'OPEN', count: 3 },
+        { status: 'RESOLVED', count: 5 },
+      ],
       [{ avg_resolution_hours: 2.4 }],
     ];
     let index = 0;
@@ -748,9 +853,20 @@ describe('getAdminAnalytics', () => {
     expect(result.kpis.avgDeliveryMinutes).toEqual({ value: 19.5, previous: 22, deltaPercent: -11.4 });
     expect(result.series).toHaveLength(7);
     expect(result.restaurantLeaderboard[0].completionRatePercent).toBe(83.3);
-    expect(result.riderOps.verificationCounts).toEqual({ DRAFT: 0, PENDING: 2, APPROVED: 5, REJECTED: 0, SUSPENDED: 0 });
+    expect(result.riderOps.verificationCounts).toEqual({
+      DRAFT: 0,
+      PENDING: 2,
+      APPROVED: 5,
+      REJECTED: 0,
+      SUSPENDED: 0,
+    });
     expect(result.riderOps.availabilityCounts).toEqual({ OFFLINE: 0, ONLINE: 3, ON_DELIVERY: 1 });
-    expect(result.riderOps.payoutLiabilityCents).toEqual({ pendingCents: 1200, approvedCents: 800, paidCents: 4500, voidCents: 0 });
+    expect(result.riderOps.payoutLiabilityCents).toEqual({
+      pendingCents: 1200,
+      approvedCents: 800,
+      paidCents: 4500,
+      voidCents: 0,
+    });
     expect(result.supportHealth.statusCounts).toEqual({ OPEN: 3, IN_PROGRESS: 0, RESOLVED: 5, CLOSED: 0 });
     expect(result.supportHealth.avgResolutionHours).toBe(2.4);
   });
@@ -765,6 +881,7 @@ Expected: FAIL because `getOwnerAnalytics` and `getAdminAnalytics` are not expor
 - [ ] **Step 3: Implement `getOwnerAnalytics` and `getAdminAnalytics` in `apps/api/src/analytics.ts`**
 
 Add the SQL helpers and `getOwnerAnalytics` / `getAdminAnalytics` to `apps/api/src/analytics.ts`:
+
 - Enforce canonical eligibility `(o.payment_method <> 'STRIPE' OR o.payment_status = 'PAID')`.
 - For `'all'`, determine bucket granularity (`day` if span ≤ 90d, `week` if ≤ 540d, else `month`) using SQL `date_trunc` in UTC.
 - Normalize `statusFunnel` across all 7 `ORDER_STATUSES`, `paymentBreakdown` across `['STRIPE', 'CASH']`, `verificationCounts`, `availabilityCounts`, and `supportHealth.statusCounts` so no key is ever missing.
@@ -773,6 +890,7 @@ Add the SQL helpers and `getOwnerAnalytics` / `getAdminAnalytics` to `apps/api/s
 - [ ] **Step 4: Wire the 4 thin endpoints in `apps/api/src/routes.ts`**
 
 1. Import analytics functions at the top of `apps/api/src/routes.ts`:
+
 ```ts
 import {
   analyticsRangeSchema,
@@ -782,14 +900,18 @@ import {
   getOwnerAnalytics,
 } from './analytics';
 ```
+
 2. Add owner endpoints right before `router.get('/owner/orders', ...)`:
+
 ```ts
 router.get('/owner/analytics', auth, async (req, res, next) => {
   try {
-    const query = z.object({
-      restaurantId: z.string().uuid().optional(),
-      range: analyticsRangeSchema,
-    }).parse(req.query);
+    const query = z
+      .object({
+        restaurantId: z.string().uuid().optional(),
+        range: analyticsRangeSchema,
+      })
+      .parse(req.query);
     const restaurantId = await ownedRestaurantId(req.userId!, query.restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const analytics = await getOwnerAnalytics(pool, restaurantId, query.range);
@@ -802,10 +924,12 @@ router.get('/owner/analytics', auth, async (req, res, next) => {
 
 router.get('/owner/analytics/export', auth, async (req, res, next) => {
   try {
-    const query = z.object({
-      restaurantId: z.string().uuid().optional(),
-      range: analyticsRangeSchema,
-    }).parse(req.query);
+    const query = z
+      .object({
+        restaurantId: z.string().uuid().optional(),
+        range: analyticsRangeSchema,
+      })
+      .parse(req.query);
     const restaurantId = await ownedRestaurantId(req.userId!, query.restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
     const analytics = await getOwnerAnalytics(pool, restaurantId, query.range);
@@ -818,7 +942,9 @@ router.get('/owner/analytics/export', auth, async (req, res, next) => {
   }
 });
 ```
+
 3. Add admin endpoints right after `router.post('/admin/riders/:userId/verification/cancel', ...)`:
+
 ```ts
 router.get('/admin/analytics', auth, async (req, res, next) => {
   try {
@@ -862,11 +988,13 @@ git commit -m "feat(api): add Owner and Authority analytics endpoints and CSV ex
 ### Task 4: Frontend CSV Download Helper, Styles & `apps/web/src/analytics.tsx`
 
 **Files:**
+
 - Modify: `apps/web/src/api.ts:1-23`
 - Modify: `apps/web/src/styles.css:1-3`
 - Create: `apps/web/src/analytics.tsx`
 
 **Interfaces:**
+
 - Consumes: `api` and `downloadAuthenticatedCsv` from `apps/web/src/api.ts`; API JSON contracts from Task 3 (`/owner/analytics`, `/owner/analytics/export`, `/admin/analytics`, `/admin/analytics/export`).
 - Produces:
   - `downloadAuthenticatedCsv(path: string, fallbackFilename: string): Promise<void>` in `apps/web/src/api.ts`
@@ -916,6 +1044,7 @@ Add forced-colors-safe tab underline (`[role="tab"][aria-selected="true"]::after
 - [ ] **Step 3: Create `apps/web/src/analytics.tsx`**
 
 Implement:
+
 - `RangeToolbar` (`7d`, `30d`, `90d`, `all` segmented selector, Refresh button, Export CSV button with busy spinner & error reporting).
 - `KpiCard` (`tabular-nums`, RM/count/rate/duration formatting, trend badge with `invertTrend` option for cancellation rate and prep/delivery time).
 - `TimelineChart` (responsive SVG area + bar chart with `Revenue (RM)` / `Orders` toggle, horizontal gridlines, sparse date axis ticks, hover + keyboard-focusable points with active bucket readout bar).
@@ -941,18 +1070,21 @@ git commit -m "feat(web): add Owner and Authority analytics dashboards with SVG 
 ### Task 5: Wire Owner Analytics Tab, Tabbed Authority Workspace, Docs & End-to-End Verification
 
 **Files:**
+
 - Modify: `apps/web/src/main.tsx:1-20`
 - Modify: `apps/web/src/main.tsx:998-1095` (`RiderAuthorityPage`)
 - Modify: `apps/web/src/main.tsx:1885-2065` (`RestaurantDashboard`)
 - Modify: `README.md:275-336`
 
 **Interfaces:**
+
 - Consumes: `OwnerAnalyticsPanel`, `AuthorityAnalyticsPanel` from `apps/web/src/analytics.tsx`.
 - Produces: Integrated **Analytics** tab in `RestaurantDashboard` and accessible single-row tabbed navigation (`Analytics`, `Rider verification`, `Rider payouts`, `Support desk`) in `RiderAuthorityPage`.
 
 - [ ] **Step 1: Import `OwnerAnalyticsPanel` and `AuthorityAnalyticsPanel` in `apps/web/src/main.tsx`**
 
 Add import near top of `apps/web/src/main.tsx`:
+
 ```ts
 import { AuthorityAnalyticsPanel, OwnerAnalyticsPanel } from './analytics';
 ```
@@ -983,11 +1115,14 @@ Add `GET /api/owner/analytics`, `GET /api/owner/analytics/export` under Restaura
 - [ ] **Step 5: Run full verification suite**
 
 Run:
+
 ```bash
 npm run test
 npm run build
 ```
+
 Expected:
+
 - All Vitest tests pass (`0` failures).
 - Both `apps/api` and `apps/web` TypeScript + production builds exit `0`.
 

@@ -11,11 +11,14 @@ export const pool = new Pool({
   max: Math.max(1, Number(process.env.DATABASE_POOL_MAX) || 20),
   idleTimeoutMillis: Math.max(1_000, Number(process.env.DATABASE_IDLE_TIMEOUT_MS) || 30_000),
   connectionTimeoutMillis: Math.max(1_000, Number(process.env.DATABASE_CONNECTION_TIMEOUT_MS) || 5_000),
-  ssl: process.env.NODE_ENV === 'production'
-    ? { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false' }
-    : undefined,
+  ssl:
+    process.env.NODE_ENV === 'production'
+      ? { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false' }
+      : undefined,
 });
-pool.on('error', (error) => console.error(JSON.stringify({ level: 'error', event: 'database_pool_error', error: error.message })));
+pool.on('error', (error) =>
+  console.error(JSON.stringify({ level: 'error', event: 'database_pool_error', error: error.message })),
+);
 export async function tx<T>(fn: (client: PoolClient) => Promise<T>) {
   const client = await pool.connect();
   // A truthy value passed to release() destroys the connection instead of returning a
@@ -31,7 +34,9 @@ export async function tx<T>(fn: (client: PoolClient) => Promise<T>) {
       await client.query('ROLLBACK');
     } catch (rollbackError) {
       brokenConnection = rollbackError instanceof Error ? rollbackError : new Error('ROLLBACK failed');
-      console.error(JSON.stringify({ level: 'error', event: 'transaction_rollback_failed', error: brokenConnection.message }));
+      console.error(
+        JSON.stringify({ level: 'error', event: 'transaction_rollback_failed', error: brokenConnection.message }),
+      );
     }
     // Always surface the original failure; it is what the route maps to a response.
     throw error;

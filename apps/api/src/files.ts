@@ -27,11 +27,20 @@ filesRouter.get('/:visibility/:file', async (req, res) => {
     res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     pipeline(file.body, res, (error) => {
       if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
-        console.error(JSON.stringify({ level: 'error', event: 'stored_file_stream_failed', key, error: error.message }));
+        console.error(
+          JSON.stringify({ level: 'error', event: 'stored_file_stream_failed', key, error: error.message }),
+        );
       }
     });
   } catch (error) {
-    console.error(JSON.stringify({ level: 'error', event: 'stored_file_read_failed', key, error: error instanceof Error ? error.message : 'Unknown error' }));
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'stored_file_read_failed',
+        key,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      }),
+    );
     if (!res.headersSent) res.status(502).json({ error: 'The file could not be loaded right now.' });
   }
 });

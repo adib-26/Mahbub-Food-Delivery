@@ -5,16 +5,19 @@ services:
       POSTGRES_DB: food_delivery
       POSTGRES_USER: food_delivery
       POSTGRES_PASSWORD: food_delivery
-    ports: ["5432:5432"]
-    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    ports: ['5432:5432']
+    volumes: ['postgres_data:/var/lib/postgresql/data']
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U food_delivery -d food_delivery"]
+      test: ['CMD-SHELL', 'pg_isready -U food_delivery -d food_delivery']
       interval: 5s
       timeout: 5s
       retries: 10
   mailpit:
     image: axllent/mailpit:v1.20
-    ports: ["1025:1025", "8025:8025"]
+    ports: ['1025:1025', '8025:8025']
+  redis:
+    image: redis:7-alpine
+    ports: ['6379:6379']
   api:
     build:
       # The repository root is the build context so images install from package-lock.json.
@@ -25,21 +28,24 @@ services:
       # Inside the compose network the services are reachable by name, not localhost.
       SMTP_HOST: mailpit
       DATABASE_URL: postgresql://food_delivery:food_delivery@db:5432/food_delivery
+      REDIS_URL: redis://redis:6379
     # Uploaded images survive container rebuilds (STORAGE_DRIVER=local, the default).
-    volumes: ["api_uploads:/app/apps/api/uploads"]
-    ports: ["4000:4000"]
+    volumes: ['api_uploads:/app/apps/api/uploads']
+    ports: ['4000:4000']
     depends_on:
       db: { condition: service_healthy }
       mailpit: { condition: service_started }
+      redis: { condition: service_started }
   web:
     build:
       context: .
       dockerfile: apps/web/Dockerfile
       args:
-        VITE_API_URL: http://localhost:4000/api
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:4000/api}
+        CSP_API_ORIGIN: ${CSP_API_ORIGIN:-http://localhost:4000}
         VITE_GOOGLE_MAPS_API_KEY: ${VITE_GOOGLE_MAPS_API_KEY}
         VITE_GOOGLE_MAPS_MAP_ID: ${VITE_GOOGLE_MAPS_MAP_ID:-344249d71a3e2b5d34632aae}
-    ports: ["5173:80"]
+    ports: ['5173:80']
     depends_on: [api]
 volumes:
   postgres_data:

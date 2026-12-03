@@ -1,5 +1,6 @@
 import { Component, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from './api';
+import { disputeStatusNote, paymentStatusNote } from './shared';
 import { ReviewForm, reviewTargetLabel, type ReviewTarget } from './reviewForm';
 import {
   addMapPin,
@@ -63,7 +64,8 @@ type Order = {
   id: string;
   status: string;
   paymentMethod?: OrderPaymentMethod;
-  paymentStatus?: 'UNPAID' | 'PAID' | 'NOT_REQUIRED' | 'REFUND_PENDING' | 'REFUNDED';
+  paymentStatus?: 'UNPAID' | 'PAID' | 'NOT_REQUIRED' | 'REFUND_PENDING' | 'REFUNDED' | 'PARTIALLY_REFUNDED';
+  disputeStatus?: string | null;
   paidAt?: string | null;
   totalCents: number;
   discountCents?: number;
@@ -903,12 +905,20 @@ export function AddressesPanel() {
 
 export function FavoritesPanel() {
   const [restaurants, setRestaurants] = useState<Restaurant[] | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState('');
 
+  function loadRestaurants(cursor?: string | null) {
+    const params = new URLSearchParams({ limit: '24' });
+    if (cursor) params.set('cursor', cursor);
+    return api<{ restaurants: Restaurant[]; nextCursor: string | null }>(`/restaurants?${params}`).then((response) => {
+      setRestaurants((current) => cursor ? [...(current || []), ...response.restaurants] : response.restaurants);
+      setNextCursor(response.nextCursor);
+    });
+  }
+
   useEffect(() => {
-    api<{ restaurants: Restaurant[] }>('/restaurants')
-      .then((response) => setRestaurants(response.restaurants))
-      .catch((requestError) => setError(errorMessage(requestError)));
+    loadRestaurants().catch((requestError) => setError(errorMessage(requestError)));
   }, []);
 
   async function toggle(restaurant: Restaurant) {
@@ -964,6 +974,7 @@ export function FavoritesPanel() {
               </div>
             ))}
           </div>
+          {nextCursor && <button type="button" className="mt-4 rounded-xl border border-brand px-4 py-2 text-sm font-bold text-brand" onClick={() => void loadRestaurants(nextCursor).catch((requestError) => setError(errorMessage(requestError)))}>Show more restaurants</button>}
         </>
       )}
     </PanelShell>
@@ -1030,6 +1041,7 @@ function RestaurantCustomerReviews({ restaurant, reviews }: { restaurant: Restau
 
 export function RestaurantMenuPanel() {
   const [restaurants, setRestaurants] = useState<Restaurant[] | null>(null);
+  const [restaurantCursor, setRestaurantCursor] = useState<string | null>(null);
   const [orders, setOrders] = useState<Order[] | null>(null);
   const [addresses, setAddresses] = useState<Address[] | null>(null);
   const [loyaltyRewards, setLoyaltyRewards] = useState<LoyaltyReward[]>([]);
@@ -1046,10 +1058,17 @@ export function RestaurantMenuPanel() {
   const [placing, setPlacing] = useState(false);
   const [reviewingRestaurantOrderId, setReviewingRestaurantOrderId] = useState<string | null>(null);
 
+  function loadRestaurantPage(cursor?: string | null) {
+    const params = new URLSearchParams({ limit: '24' });
+    if (cursor) params.set('cursor', cursor);
+    return api<{ restaurants: Restaurant[]; nextCursor: string | null }>(`/restaurants?${params}`).then((response) => {
+      setRestaurants((current) => cursor ? [...(current || []), ...response.restaurants] : response.restaurants);
+      setRestaurantCursor(response.nextCursor);
+    });
+  }
+
   useEffect(() => {
-    api<{ restaurants: Restaurant[] }>('/restaurants')
-      .then((response) => setRestaurants(response.restaurants))
-      .catch((requestError) => setError(errorMessage(requestError)));
+    loadRestaurantPage().catch((requestError) => setError(errorMessage(requestError)));
     api<{ orders: Order[] }>('/orders')
       .then((response) => setOrders(response.orders))
       .catch(() => undefined);
@@ -1136,6 +1155,7 @@ export function RestaurantMenuPanel() {
       {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">{notice}</p>}
       {!menu ? (
         !restaurants ? <p className="text-slate-500">Loading restaurants…</p> : (
+          <>
           <div className="grid gap-4 md:grid-cols-2">
             {restaurants.map((restaurant) => (
               <button key={restaurant.id} type="button" className="group overflow-hidden rounded-2xl border border-sage text-left transition hover:border-brand hover:shadow-sm" onClick={() => void openRestaurant(restaurant)}>
@@ -1148,6 +1168,8 @@ export function RestaurantMenuPanel() {
               </button>
             ))}
           </div>
+          {restaurantCursor && <button type="button" className="mt-4 rounded-xl border border-brand px-4 py-2 text-sm font-bold text-brand" onClick={() => void loadRestaurantPage(restaurantCursor).catch((requestError) => setError(errorMessage(requestError)))}>Show more restaurants</button>}
+          </>
         )
       ) : (
         <div>
@@ -1443,15 +1465,7 @@ export function OrdersPanel() {
                 </div>
                 <p className="mt-3 text-sm font-semibold text-slate-600">
                   Payment: {order.paymentMethod === 'STRIPE' ? 'Stripe' : 'Cash on delivery'}
-                  {order.paymentStatus === 'UNPAID'
-                    ? ' · awaiting payment'
-                    : order.paymentStatus === 'PAID'
-                      ? ' · paid'
-                      : order.paymentStatus === 'REFUND_PENDING'
-                        ? ' · refund in progress'
-                        : order.paymentStatus === 'REFUNDED'
-                          ? ' · refunded'
-                          : ''}
+                  {[paymentStatusNote(order.paymentStatus), disputeStatusNote(order.disputeStatus)].filter(Boolean).map((note) => ` · ${note}`)}
                 </p>
                 {order.status === 'DELIVERED' && (
                   <div className="mt-4">

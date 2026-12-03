@@ -4,23 +4,135 @@
 
 body {
   margin: 0;
-  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-family: Outfit, ui-sans-serif, system-ui, sans-serif;
+  font-size: 1rem;
+  line-height: 1.5;
+  color: #24160f;
+  background-color: #f6efe4;
+  background-image:
+    radial-gradient(circle at 12px 12px, rgb(111 42 22 / 0.09) 1.5px, transparent 0),
+    linear-gradient(180deg, rgb(243 226 196 / 0.55), transparent 18rem);
+  background-size:
+    24px 24px,
+    auto;
+  accent-color: #6f2a16;
+  color-scheme: light;
+  text-align: start;
+}
+
+h1,
+h2,
+h3,
+.font-black {
+  font-family: Fraunces, 'Iowan Old Style', Palatino, serif;
+  font-optical-sizing: auto;
+  letter-spacing: -0.03em;
+}
+
+h1,
+h2 {
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+::selection {
+  background: #f3e2c4;
+  color: #24160f;
 }
 
 .field {
   display: block;
   width: 100%;
   box-sizing: border-box;
-  border: 1px solid #dce9df;
-  border-radius: 0.75rem;
-  padding: 0.8rem;
+  border: 1.5px solid #24160f;
+  border-radius: 0.9rem 0.2rem;
+  background: rgb(255 250 244 / 0.86);
+  padding: 0.8rem 0.9rem;
   margin-bottom: 0.8rem;
   outline: none;
+  color: #24160f;
 }
 
 .field:focus {
-  border-color: #1e6b4d;
-  box-shadow: 0 0 0 3px #dce9df;
+  border-color: #6f2a16;
+  box-shadow: 0.2rem 0.2rem 0 #f3e2c4;
+}
+
+.field:user-invalid {
+  border-color: #9f1239;
+  box-shadow: none;
+}
+
+.field::placeholder {
+  color: rgb(36 22 15 / 0.45);
+}
+
+.mahbub-mark {
+  display: grid;
+  width: 2.4rem;
+  height: 2.4rem;
+  place-items: center;
+  border: 1.5px solid #f6efe4;
+  border-radius: 0.85rem 0.2rem 0.7rem 0.2rem;
+  background: #6f2a16;
+  color: #f6efe4;
+  font-family: Fraunces, serif;
+  font-weight: 700;
+  line-height: 1;
+  transform: rotate(-6deg);
+}
+
+.rounded-3xl {
+  border-radius: 1.55rem 0.4rem 1.25rem 0.45rem;
+}
+
+.rounded-2xl {
+  border-radius: 1.1rem 0.28rem 0.95rem 0.32rem;
+}
+
+.rounded-xl {
+  border-radius: 0.8rem 0.22rem;
+}
+
+.bg-white.rounded-3xl,
+.bg-white.rounded-2xl,
+.bg-white.shadow-sm {
+  border: 1px solid rgb(36 22 15 / 0.14);
+  box-shadow: 0.28rem 0.28rem 0 rgb(111 42 22 / 0.16);
+}
+
+.bg-emerald-50 {
+  background-color: #fbf6ea;
+}
+.bg-emerald-100,
+.bg-emerald-300\/15 {
+  background-color: #f3e2c4;
+}
+.text-emerald-800,
+.text-emerald-900,
+.text-emerald-950,
+.text-emerald-700 {
+  color: #6f2a16;
+}
+.text-emerald-200,
+.text-emerald-100 {
+  color: #f3e2c4;
+}
+.border-emerald-100,
+.border-emerald-200,
+.ring-emerald-200 {
+  border-color: #e4d0a4;
+}
+.hover\:bg-emerald-800:hover,
+.hover\:bg-emerald-100:hover {
+  background-color: #4a1c10;
+}
+.hover\:bg-emerald-100:hover {
+  background-color: #f3e2c4;
+  color: #24160f;
 }
 
 .workspace-tablist {

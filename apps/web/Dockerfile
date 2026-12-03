@@ -16,6 +16,9 @@ ENV VITE_GOOGLE_MAPS_MAP_ID=$VITE_GOOGLE_MAPS_MAP_ID
 RUN npm run build --workspace apps/web
 
 FROM nginx:1.27-alpine
+ARG CSP_API_ORIGIN=http://localhost:4000
+ENV CSP_API_ORIGIN=${CSP_API_ORIGIN}
+ENV NGINX_ENVSUBST_FILTER=^CSP_API_ORIGIN$
 COPY --from=build /app/apps/web/dist /usr/share/nginx/html
-COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
+COPY apps/web/nginx.conf /etc/nginx/templates/default.conf.template
 EXPOSE 80
