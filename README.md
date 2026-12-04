@@ -17,8 +17,10 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - One-time email verification (including resend) and forgot/reset-password flows
 - Multiple delivery addresses with a single default address
 - Restaurant favorites / wishlist
-- Restaurant browser with cuisine tags, business hours, menu-first ordering, guided option selection, and a calculated cart
+- Restaurant browser with search (name, cuisine, or city), cuisine tags, business hours, an "open now" check against the published hours, menu-first ordering, guided option selection (single choices are radio buttons), and a calculated cart
+- The cart is saved per account in the browser, so it survives switching tabs, adding an address, a cancelled Stripe checkout, and page reloads. A restored cart is re-priced from the live menu, and items or options that are gone are removed
 - Server-authoritative checkout: clients submit menu item IDs, a delivery address, and an optional coupon; prices, item discounts, coupon discounts, selection rules, and minimum orders are recalculated on the API
+- Live order tracking: active orders refresh every 15 seconds and show a progress bar, line items with options, totals, the restaurant's phone number, and a status timeline. A customer can cancel an order until the restaurant accepts it; a card payment is refunded in full
 - Order history with line items, coupon savings, delivery address, rider name, and a status timeline
 - Notification center with unread tracking, order lifecycle alerts, channel preferences, email delivery, push permission, and live polling
 - Card payments use Stripe Checkout; Mahbub never collects or stores card details or payment tokens
@@ -34,21 +36,24 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Role-based registration and sign-in (`Customer`, `Restaurant owner`, or `Rider`) with the correct workspace opened for each account
 - Multi-restaurant owner workspace: choose a managed restaurant, claim an unassigned existing restaurant, or create a new one. After a claim, the owner sees only orders placed from that point, so earlier customers' details stay private
 - Restaurant profile management: logo and banner (JPG, PNG, or WebP), address, phone, description, and cuisine categories
-- Weekly business hours for every day, delivery radius, minimum order, and Open / Busy / Closed controls. Checkout enforces the published schedule in Malaysia time, including hours that run past midnight, and rejects addresses beyond the restaurant's radius using straight-line distance
-- Menu catalogue with categories, item pricing, image uploads, display order, availability, and preparation times
-- Configurable variation and add-on groups with choices, availability, selection limits, and price adjustments
+- Weekly business hours for every day, delivery radius, minimum order, and Open / Busy / Closed controls that take effect immediately. Checkout enforces the published schedule in Malaysia time, including hours that run past midnight, and rejects addresses beyond the restaurant's radius using straight-line distance
+- Menu catalogue with categories, item pricing, image uploads, display order, availability (including a one-tap "Mark sold out"), and preparation times. Phone photos are resized in the browser before upload
+- Configurable variation and add-on groups with choices, availability, selection limits, and price adjustments. A required group must have enough available options to be orderable, and a fixed discount must be less than the item price
 - Item-level percentage or fixed-amount discounts with start/end scheduling
 - Promotion alerts for customer accounts, with an owner-controlled “Notify customers” action for active offers. Each menu item can broadcast its offer once per `PROMOTION_NOTIFY_COOLDOWN_HOURS` (24 by default), and customers who turn promotions off receive nothing
-- Kitchen order queue: accept or reject pending orders, then mark them preparing and ready for pickup
+- Kitchen order queue: accept or reject pending orders, then mark them preparing and ready for pickup. Each order shows the chosen options, the time left before it is cancelled automatically, the delivery contact, and the rider once one has it. Oldest active orders come first
+- New-order alerts: a chime, the pending count in the tab title, and a browser notification (after the owner turns alerts on)
+- Rejecting or cancelling asks for a reason, which the customer receives. An accepted order can still be cancelled (with a full card refund) until a rider takes it. Orders whose card payment was refunded cannot be accepted or cooked
 
 ### Rider
 
 - Dedicated rider registration and a protected rider workspace
 - Standalone rider-authority verification queue at `/authority/riders` for administrator review
 - Removing a verification document or cancelling a submission resets the rider to `DRAFT`, forces them offline, and requires a new approval. A suspended rider cannot resubmit, cancel, or remove documents; only operations can lift a suspension
-- Available-order list for meals marked ready by the restaurant. It shows the delivery area only; the customer's name, phone, and street address appear once the rider accepts the pickup
-- Pickup assigns the rider to the order and moves it to `PICKED_UP` (one active delivery at a time)
-- Confirm delivery to mark the order `DELIVERED` and credit customer loyalty points
+- Available-order list for meals marked ready by the restaurant, refreshed every 15 seconds while online. It shows the delivery area only; the customer's name, phone, and street address appear once the rider accepts the pickup. Each order shows the estimated earning, and kitchens are sorted nearest first when the rider's location is known. Riders never see orders they placed themselves
+- Pickup assigns the rider to the order and moves it to `PICKED_UP` (one active delivery at a time). The active delivery has navigation links to the restaurant and to the customer (from the phone's current location) and call buttons for both
+- A rider who cannot finish a delivery can release it with a reason; the order returns to the ready queue and the reason is kept on the order timeline
+- Confirm delivery with a photo (taken with the phone camera and resized before upload) to mark the order `DELIVERED` and credit customer loyalty points
 
 ### Platform
 
@@ -208,7 +213,7 @@ Notes:
 - For **local `npm run dev`**, `SMTP_HOST=localhost` and `DATABASE_URL=…@localhost:5432…` are correct because Mailpit and Postgres are published on the host.
 - The web Vite config reads the root `.env`, so add `VITE_GOOGLE_MAPS_API_KEY` and `VITE_GOOGLE_MAPS_MAP_ID` there for local development (or export them before starting Vite). Vite does not load arbitrary TOML files automatically.
 - For the **API container**, `docker-compose.yml` overrides `SMTP_HOST=mailpit` and `DATABASE_URL=…@db:5432…` so those services resolve on the Compose network.
-- Pending orders that have not been accepted within `PENDING_ORDER_EXPIRY_HOURS` (2 by default) are automatically cancelled. The API checks at startup, every 15 minutes, and whenever customer or restaurant order lists are loaded.
+- Pending orders that have not been accepted within `PENDING_ORDER_EXPIRY_HOURS` (2 by default) are automatically cancelled; card orders count from the moment they were paid. The API checks at startup, every 15 minutes, and when customer or restaurant order lists are loaded (at most every 30 seconds per API instance).
 - The customer **Account → Addresses** panel draws the map with `VITE_GOOGLE_MAPS_API_KEY` (Maps JavaScript API, Map ID `344249d71a3e2b5d34632aae`). Place search, reverse lookup, restaurant location geocoding, and geocoding old saved addresses for radius checks go through the API using `GOOGLE_GEOCODING_API_KEY`, so the Geocoding key stays off the browser. Restrict the map key to HTTP referrers and the geocoding key to the Geocoding API.
 - To enable WhatsApp alerts, set `VONAGE_API_KEY` and `VONAGE_API_SECRET` in `.env`. Messages go through the [Vonage Messages API sandbox](https://dashboard.nexmo.com/messages/sandbox) (`VONAGE_MESSAGES_API_URL` and `VONAGE_WHATSAPP_FROM=14157386102` by default). Allow-list your personal WhatsApp number on that sandbox page, then save the same number in **Account → Notifications** and turn on WhatsApp. Malaysian numbers without a country code use `VONAGE_DEFAULT_COUNTRY_CODE=60`. Sandbox text messages only work inside the 24-hour customer-care window after you message the sandbox number. If you configure inbound or status callbacks, also set `VONAGE_SIGNATURE_SECRET` from Vonage's API settings; unsigned callbacks, invalid JWTs, and bodies that do not match the signed `payload_hash` are rejected. Mailpit is still only for email.
 - To enable Stripe Checkout, set `STRIPE_SECRET_KEY` and `STRIPE_PUBLISHABLE_KEY` in local `.env` only. The secret key never goes to the browser. Choosing **Pay with Stripe** creates an unpaid order, then redirects to Stripe’s hosted page. After payment, the success URL calls `POST /api/orders/stripe/sync`, and `POST /api/webhooks/stripe` is the source of truth when a webhook secret is configured (`stripe listen --forward-to localhost:4000/api/webhooks/stripe`). Payment confirmation matches the stored Checkout Session ID, configured currency, and order total. `charge.refunded` records a full or partial refund, including one issued in the Stripe Dashboard, and `charge.dispute.*` records the dispute for the restaurant and for authority staff. Unpaid Stripe orders are hidden from the kitchen. Use `STRIPE_CURRENCY=myr` unless your Stripe account needs another test currency.
@@ -267,6 +272,7 @@ DELETE /api/favorites/:restaurantId
 GET    /api/orders
 GET    /api/orders/:id
 POST   /api/orders
+POST   /api/orders/:id/cancel
 POST   /api/orders/stripe/sync
 POST   /api/orders/:id/cancel-unpaid
 GET    /api/billing/config
@@ -297,11 +303,13 @@ Order placement, restaurant acceptance, rider pickup, and delivery create notifi
 ### Customer menu and checkout (bearer access token)
 
 ```
-GET  /api/restaurants
+GET  /api/restaurants?q=
 GET  /api/restaurants/:id/menu
 GET  /api/coupons?restaurantId=
 POST /api/orders
 ```
+
+`GET /api/restaurants` accepts an optional `q` that matches the restaurant name, city, or a cuisine tag, and each restaurant carries `isOpenNow` (its published hours, in Malaysia time). `POST /api/orders/:id/cancel` cancels the customer's own order while it is still `PENDING`; a paid card order is refunded in full and a redeemed coupon or loyalty reward is returned.
 
 `POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, an optional `couponCode`, and `paymentMethod` (`CASH` or `STRIPE`). Checkout verifies the saved address is within the restaurant's geocoded delivery radius; missing address or restaurant coordinates are geocoded and saved on demand. Stripe orders create a Checkout Session and return `checkoutUrl`; the kitchen only sees the order after Stripe reports payment. Cash orders need no saved card. The API does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide, restaurant-specific, or a customer-owned RM2 loyalty reward. Each loyalty reward is unlocked at a 60-point milestone, works at any restaurant, and is redeemed only once.
 
@@ -312,6 +320,7 @@ GET    /api/owner/restaurants
 GET    /api/owner/restaurant
 POST   /api/owner/restaurant
 PUT    /api/owner/restaurant
+PATCH  /api/owner/restaurant/status
 POST   /api/owner/restaurant/:id/claim
 GET    /api/owner/analytics?restaurantId=&range=7d|30d|90d|all
 GET    /api/owner/analytics/export?restaurantId=&range=7d|30d|90d|all
@@ -323,10 +332,11 @@ PUT    /api/owner/menu/categories/:id
 DELETE /api/owner/menu/categories/:id
 POST   /api/owner/menu/items
 PUT    /api/owner/menu/items/:id
+PATCH  /api/owner/menu/items/:id/availability
 DELETE /api/owner/menu/items/:id
 ```
 
-`GET /api/owner/restaurants` returns restaurants already managed by the owner plus unassigned restaurants available to claim. `POST /api/owner/restaurant` creates another restaurant; profile, menu, and order endpoints accept an optional `?restaurantId=` so each workspace is scoped to the selected restaurant. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, or `READY`. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are uploaded as PNG, JPEG, or WebP (checked by file signature), saved to file storage, and returned as URLs. When saving a profile or item, send back the image URL the API returned to keep the current image, a new data URL to replace it, or `null` to remove it. URLs pointing at another restaurant's or item's file are rejected.
+`GET /api/owner/restaurants` returns restaurants already managed by the owner plus unassigned restaurants available to claim. `POST /api/owner/restaurant` creates another restaurant; profile, menu, and order endpoints accept an optional `?restaurantId=` so each workspace is scoped to the selected restaurant. `PATCH /api/owner/restaurant/status` sets `OPEN`, `BUSY`, or `CLOSED` on its own, and `PATCH /api/owner/menu/items/:id/availability` marks an item sold out without changing its options. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, `READY`, or `CANCEL` (for an accepted order no rider has taken yet; a `note` with the reason is required). The order list returns active orders first, oldest first, then up to 200 orders in total, with each line's chosen options, the `acceptBy` deadline for pending orders, and the rider name and pickup time. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are uploaded as PNG, JPEG, or WebP (checked by file signature), saved to file storage, and returned as URLs. When saving a profile or item, send back the image URL the API returned to keep the current image, a new data URL to replace it, or `null` to remove it. URLs pointing at another restaurant's or item's file are rejected.
 
 ### Rider (bearer access token, `RIDER` role)
 
@@ -347,12 +357,13 @@ GET   /api/rider/orders/available
 GET   /api/rider/orders/active
 GET   /api/rider/orders/:id/route
 POST  /api/rider/orders/:id/pickup
+POST  /api/rider/orders/:id/release
 POST  /api/rider/orders/:id/deliver
 GET   /api/rider/earnings?period=TODAY|WEEK|MONTH
 GET   /api/rider/trips
 ```
 
-Rider registrations begin in `DRAFT`. A rider adds an active vehicle, submits document images, and waits for an operations administrator to approve the profile before they can switch online or claim a delivery. Location updates maintain a current location snapshot and an auditable location history. Pickup changes availability to `ON_DELIVERY`; completing a delivery requires a proof image and creates a unique delivery proof plus immutable pending earnings record in the same transaction.
+Rider registrations begin in `DRAFT`. A rider adds an active vehicle, submits document images, and waits for an operations administrator to approve the profile before they can switch online or claim a delivery. Location updates maintain a current location snapshot and an auditable location history. Pickup changes availability to `ON_DELIVERY`; completing a delivery requires a proof image and creates a unique delivery proof plus immutable pending earnings record in the same transaction. `POST /api/rider/orders/:id/release` takes a `reason`, puts the order back to `READY` without a rider, and sets the rider online again. "Today" and "this week" earnings follow the Malaysian calendar, and the unpaid total includes earnings operations has approved but not yet paid.
 
 Route handoff uses a Google Maps Directions URL built from the rider’s latest location and the assigned delivery address, so live traffic and turn-by-turn navigation remain in the navigation provider rather than being simulated in Mahbub. The authority workspace sets the durable earnings policy for future deliveries: a base fee plus a percentage of the order total. `RIDER_EARNING_BASE_CENTS` (default RM3) and `RIDER_EARNING_PERCENT` (default 10%) are used only as the first-run defaults.
 

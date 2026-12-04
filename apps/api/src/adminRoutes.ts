@@ -3,7 +3,7 @@ import {
   auth,
   deleteStoredFiles,
   ensureRiderProfile,
-  expireStalePendingOrders,
+  expireStalePendingOrdersIfDue,
   formatAdminAnalyticsCsv,
   formatRiderPayoutPolicy,
   getAdminAnalytics,
@@ -412,7 +412,7 @@ router.post('/admin/riders/:userId/verification/cancel', auth, async (req, res, 
 router.get('/admin/analytics', auth, async (req, res, next) => {
   try {
     if (!(await isAdmin(req.userId!))) return res.status(403).json({ error: 'Administrator access is required' });
-    await expireStalePendingOrders();
+    await expireStalePendingOrdersIfDue();
     const { range } = z.object({ range: analyticsRangeSchema }).parse(req.query);
     const analytics = await getAdminAnalytics(pool, range);
     return res.json(analytics);
@@ -424,7 +424,7 @@ router.get('/admin/analytics', auth, async (req, res, next) => {
 router.get('/admin/analytics/export', auth, async (req, res, next) => {
   try {
     if (!(await isAdmin(req.userId!))) return res.status(403).json({ error: 'Administrator access is required' });
-    await expireStalePendingOrders();
+    await expireStalePendingOrdersIfDue();
     const { range } = z.object({ range: analyticsRangeSchema }).parse(req.query);
     const analytics = await getAdminAnalytics(pool, range);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');

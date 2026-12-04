@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import { api } from './api';
 import { OwnerAnalyticsPanel } from './analytics';
 import { type CustomerUser, days, type DeliveryAddress, formatMoney, formatDeliveryAddress, paymentMethodLabel, paymentStatusNote, disputeStatusNote, Brand, money, Modal } from './shared';
+import { durationLabel, playAlertChime, showBrowserNotification, timeAgo, unlockAlertSound, usePolling } from './live';
+import { imageErrorMessage, prepareImageUpload } from './images';
 
 
 type BusinessDay = { open: string; close: string; closed?: boolean };
@@ -57,6 +59,8 @@ function ownerPath(path: string, restaurantId?: string | null) {
 }
 
 
+type OrderSelection = { type: 'variation' | 'add_on'; name: string; priceCents: number };
+
 type RestaurantOrder = {
   id: string;
   status: string;
@@ -70,11 +74,17 @@ type RestaurantOrder = {
   deliveryAddress: DeliveryAddress | null;
   createdAt: string;
   updatedAt: string;
+  paidAt?: string | null;
+  // When a pending order is cancelled automatically if nobody accepts it.
+  acceptBy?: string | null;
   customerName: string;
   customerPhone: string | null;
-  items: Array<{ itemName: string; quantity: number; lineTotalCents: number }>;
+  riderName?: string | null;
+  pickedUpAt?: string | null;
+  items: Array<{ itemName: string; quantity: number; lineTotalCents: number; selections?: OrderSelection[] }>;
 };
 
+type OwnerOrderAction = 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY' | 'CANCEL';
 
 const ownerOrderStatusStyles: Record<string, string> = {
   PENDING: 'bg-amber-100 text-amber-800',
@@ -86,15 +96,41 @@ const ownerOrderStatusStyles: Record<string, string> = {
   CANCELLED: 'bg-red-100 text-red-800',
 };
 
+const ownerOrderStatusLabels: Record<string, string> = {
+  PENDING: 'New',
+  CONFIRMED: 'Accepted',
+  PREPARING: 'Preparing',
+  READY: 'Ready for pickup',
+  PICKED_UP: 'With rider',
+  DELIVERED: 'Delivered',
+  CANCELLED: 'Cancelled',
+};
 
-const ownerOrderActions: Record<string, Array<{ action: 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY'; label: string }>> = {
+const ownerOrderActions: Record<string, Array<{ action: OwnerOrderAction; label: string }>> = {
   PENDING: [
     { action: 'ACCEPT', label: 'Accept order' },
     { action: 'REJECT', label: 'Reject' },
   ],
-  CONFIRMED: [{ action: 'PREPARE', label: 'Start preparing' }],
-  PREPARING: [{ action: 'READY', label: 'Mark ready for pickup' }],
+  CONFIRMED: [
+    { action: 'PREPARE', label: 'Start preparing' },
+    { action: 'CANCEL', label: 'Cancel order' },
+  ],
+  PREPARING: [
+    { action: 'READY', label: 'Mark ready for pickup' },
+    { action: 'CANCEL', label: 'Cancel order' },
+  ],
+  READY: [{ action: 'CANCEL', label: 'Cancel order' }],
 };
+
+const activeKitchenStatuses = ['PENDING', 'CONFIRMED', 'PREPARING', 'READY'];
+
+// Full sentences: the customer reads them in the cancellation notice.
+const rejectionReasons = [
+  'The kitchen is too busy to take this order right now.',
+  'An item in this order is sold out.',
+  'The restaurant is closing soon.',
+  'We cannot deliver to this address.',
+];
 
 
 function formatOrderDate(value: string) {
@@ -104,55 +140,122 @@ function formatOrderDate(value: string) {
 }
 
 
-function RestaurantOrders({ restaurantId }: { restaurantId: string }) {
+const alertPreferenceKey = 'mahbub.kitchenAlerts';
+
+function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: string; restaurantName: string }) {
   const [orders, setOrders] = useState<RestaurantOrder[] | null>(null);
   const [error, setError] = useState('');
+  const [pollError, setPollError] = useState('');
   const [notice, setNotice] = useState('');
   const [busyId, setBusyId] = useState('');
+  const [view, setView] = useState<'active' | 'history'>('active');
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const [cancelling, setCancelling] = useState<{ order: RestaurantOrder; action: 'REJECT' | 'CANCEL' } | null>(null);
+  const [alertsOn, setAlertsOn] = useState(() => localStorage.getItem(alertPreferenceKey) === 'on');
+  const [now, setNow] = useState(() => Date.now());
+  const knownPendingIds = useRef<Set<string> | null>(null);
+  const requestSeq = useRef(0);
 
   async function loadOrders() {
+    const request = ++requestSeq.current;
     const response = await api<{ orders: RestaurantOrder[] }>(ownerPath('/owner/orders', restaurantId));
+    // An older poll that finishes late must not overwrite newer data.
+    if (request !== requestSeq.current) return;
+    const pending = response.orders.filter((order) => order.status === 'PENDING');
+    if (knownPendingIds.current) {
+      const fresh = pending.filter((order) => !knownPendingIds.current!.has(order.id));
+      if (fresh.length) {
+        playAlertChime();
+        showBrowserNotification(
+          fresh.length === 1 ? `New order for ${restaurantName}` : `${fresh.length} new orders for ${restaurantName}`,
+          fresh.map((order) => `${formatMoney(order.totalCents)} · ${order.items.map((item) => `${item.quantity}× ${item.itemName}`).join(', ')}`).join('\n'),
+          `mahbub-new-order-${restaurantId}`,
+        );
+      }
+    }
+    knownPendingIds.current = new Set(pending.map((order) => order.id));
     setOrders(response.orders);
+    setLastUpdated(new Date());
+    setPollError('');
   }
 
   useEffect(() => {
-    let active = true;
-    loadOrders().catch((requestError) => active && setError(requestError instanceof Error ? requestError.message : 'Unable to load orders.'));
-    const interval = window.setInterval(() => {
-      loadOrders().catch(() => undefined);
-    }, 15_000);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-    };
-  }, [restaurantId]);
+    loadOrders().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to load orders.'));
+  }, []);
 
-  async function updateOrder(order: RestaurantOrder, action: 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY') {
+  // Kitchens often keep this tab in the background, so polling continues while it is hidden.
+  usePolling(
+    () => loadOrders().catch((requestError) => setPollError(requestError instanceof Error ? requestError.message : 'Connection lost.')),
+    15_000,
+    { pauseWhenHidden: false },
+  );
+  // Keeps the auto-cancel countdowns moving between polls.
+  usePolling(() => setNow(Date.now()), 30_000);
+
+  const pendingCount = orders?.filter((order) => order.status === 'PENDING').length || 0;
+  useEffect(() => {
+    const baseTitle = document.title.replace(/^\(\d+\) /, '');
+    document.title = pendingCount ? `(${pendingCount}) ${baseTitle}` : baseTitle;
+    return () => {
+      document.title = document.title.replace(/^\(\d+\) /, '');
+    };
+  }, [pendingCount]);
+
+  async function enableAlerts() {
+    unlockAlertSound();
+    if ('Notification' in window && window.Notification.permission === 'default') {
+      await window.Notification.requestPermission().catch(() => 'denied');
+    }
+    localStorage.setItem(alertPreferenceKey, 'on');
+    setAlertsOn(true);
+    playAlertChime();
+  }
+
+  // Sound needs a user gesture after each page load. Any click on the page re-arms it.
+  useEffect(() => {
+    if (!alertsOn) return;
+    const arm = () => unlockAlertSound();
+    window.addEventListener('pointerdown', arm, { once: true });
+    return () => window.removeEventListener('pointerdown', arm);
+  }, [alertsOn]);
+
+  async function updateOrder(order: RestaurantOrder, action: OwnerOrderAction, note?: string) {
     setError('');
     setNotice('');
     setBusyId(`${order.id}:${action}`);
     try {
       await api(ownerPath(`/owner/orders/${order.id}`, restaurantId), {
         method: 'PATCH',
-        body: JSON.stringify({ action }),
+        body: JSON.stringify(note ? { action, note } : { action }),
       });
-      await loadOrders();
-      setNotice(action === 'REJECT' ? 'Order rejected.' : 'Order status updated.');
+      setCancelling(null);
+      const refunded = (action === 'REJECT' || action === 'CANCEL') && order.paymentMethod === 'STRIPE' && order.paymentStatus === 'PAID';
+      setNotice(
+        action === 'REJECT' || action === 'CANCEL'
+          ? `Order ${order.id.slice(0, 8).toUpperCase()} was cancelled and the customer was told why.${refunded ? ' Their card payment is being refunded.' : ''}`
+          : `Order ${order.id.slice(0, 8).toUpperCase()} is now ${(ownerOrderStatusLabels[{ ACCEPT: 'CONFIRMED', PREPARE: 'PREPARING', READY: 'READY' }[action]] || '').toLowerCase()}.`,
+      );
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to update this order.');
     } finally {
       setBusyId('');
+      await loadOrders().catch(() => undefined);
     }
   }
 
-  const pendingCount = orders?.filter((order) => order.status === 'PENDING').length || 0;
+  function onAction(order: RestaurantOrder, action: OwnerOrderAction) {
+    if (action === 'REJECT' || action === 'CANCEL') setCancelling({ order, action });
+    else void updateOrder(order, action);
+  }
+
   const activeCount = orders?.filter((order) => ['CONFIRMED', 'PREPARING'].includes(order.status)).length || 0;
   const readyCount = orders?.filter((order) => order.status === 'READY').length || 0;
+  const visibleOrders = (orders || []).filter((order) => (view === 'active' ? activeKitchenStatuses.includes(order.status) : !activeKitchenStatuses.includes(order.status)));
 
   return (
     <div>
       <div className="mb-6 grid gap-4 sm:grid-cols-3">
-        <OrderStat label="Pending" value={String(pendingCount)} note="Needs your decision" tone="amber" />
+        <OrderStat label="New" value={String(pendingCount)} note="Needs your decision" tone="amber" />
         <OrderStat label="In kitchen" value={String(activeCount)} note="Accepted or preparing" tone="blue" />
         <OrderStat label="Ready for pickup" value={String(readyCount)} note="Waiting for a rider" tone="green" />
       </div>
@@ -160,30 +263,96 @@ function RestaurantOrders({ restaurantId }: { restaurantId: string }) {
         <div>
           <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Kitchen queue</p>
           <h2 className="mt-1 text-xl font-black">Orders for this restaurant</h2>
-          <p className="mt-1 text-sm text-slate-500">New orders refresh automatically every 15 seconds.</p>
+          <p className="mt-1 text-sm text-slate-500" aria-live="polite">
+            Refreshes every 15 seconds{lastUpdated ? ` · updated ${lastUpdated.toLocaleTimeString('en-MY', { hour: 'numeric', minute: '2-digit', second: '2-digit' })}` : ''}.
+          </p>
         </div>
-        <button
-          type="button"
-          className="rounded-xl border border-sage px-4 py-2.5 text-sm font-bold text-brand transition hover:bg-sage disabled:opacity-60"
-          disabled={Boolean(busyId)}
-          onClick={() => {
-            setError('');
-            void loadOrders().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to refresh orders.'));
-          }}
-        >
-          Refresh orders
-        </button>
+        <div className="flex flex-wrap gap-2">
+          {!alertsOn ? (
+            <button type="button" className="rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-amber-600" onClick={() => void enableAlerts()}>
+              Turn on new-order alerts
+            </button>
+          ) : (
+            <button type="button" className="rounded-xl border border-sage px-4 py-2.5 text-sm font-bold text-slate-600 transition hover:bg-sage" onClick={() => { localStorage.removeItem(alertPreferenceKey); setAlertsOn(false); }}>
+              Alerts on · turn off
+            </button>
+          )}
+          <button
+            type="button"
+            className="rounded-xl border border-sage px-4 py-2.5 text-sm font-bold text-brand transition hover:bg-sage disabled:opacity-60"
+            disabled={Boolean(busyId)}
+            onClick={() => {
+              setError('');
+              void loadOrders().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to refresh orders.'));
+            }}
+          >
+            Refresh orders
+          </button>
+        </div>
       </div>
-      {error && <p className="mb-5 rounded-2xl bg-red-50 p-4 text-sm font-medium text-red-700">{error}</p>}
-      {notice && <p className="mb-5 rounded-2xl bg-emerald-50 p-4 text-sm font-medium text-emerald-800">{notice}</p>}
-      {!orders ? <p className="text-slate-500">Loading orders…</p> : orders.length === 0 ? (
-        <p className="rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-10 text-center text-slate-500">No orders for this restaurant yet. New customer orders will appear here.</p>
+      {pollError && <p className="mb-5 rounded-2xl bg-amber-50 p-4 text-sm font-medium text-amber-900" role="alert">Could not refresh the queue ({pollError}). Showing the last orders received; retrying automatically.</p>}
+      {error && <p className="mb-5 rounded-2xl bg-red-50 p-4 text-sm font-medium text-red-700" role="alert">{error}</p>}
+      {notice && <p className="mb-5 rounded-2xl bg-emerald-50 p-4 text-sm font-medium text-emerald-800" role="status">{notice}</p>}
+      <div className="mb-4 flex gap-2" role="group" aria-label="Order list">
+        {(['active', 'history'] as const).map((option) => (
+          <button key={option} type="button" aria-pressed={view === option} className={`rounded-full px-4 py-2 text-sm font-bold transition ${view === option ? 'bg-ink text-white' : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50'}`} onClick={() => setView(option)}>
+            {option === 'active' ? `Active (${pendingCount + activeCount + readyCount})` : 'Recent history'}
+          </button>
+        ))}
+      </div>
+      {!orders ? (
+        error ? <button type="button" className="rounded-xl border border-brand px-4 py-2 text-sm font-bold text-brand" onClick={() => { setError(''); void loadOrders().catch((requestError) => setError(requestError instanceof Error ? requestError.message : 'Unable to load orders.')); }}>Try again</button> : <p className="text-slate-500">Loading orders…</p>
+      ) : visibleOrders.length === 0 ? (
+        <p className="rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-10 text-center text-slate-500">{view === 'active' ? 'No orders need attention right now. New customer orders appear here.' : 'No finished orders yet.'}</p>
       ) : (
         <div className="grid gap-4">
-          {orders.map((order) => <RestaurantOrderCard key={order.id} order={order} busyId={busyId} onAction={updateOrder} />)}
+          {visibleOrders.map((order) => <RestaurantOrderCard key={order.id} order={order} busyId={busyId} now={now} onAction={onAction} />)}
         </div>
       )}
+      {cancelling && (
+        <CancelOrderDialog
+          order={cancelling.order}
+          action={cancelling.action}
+          busy={busyId === `${cancelling.order.id}:${cancelling.action}`}
+          onClose={() => setCancelling(null)}
+          onConfirm={(reason) => void updateOrder(cancelling.order, cancelling.action, reason)}
+        />
+      )}
     </div>
+  );
+}
+
+function CancelOrderDialog({ order, action, busy, onClose, onConfirm }: { order: RestaurantOrder; action: 'REJECT' | 'CANCEL'; busy: boolean; onClose: () => void; onConfirm: (reason: string) => void }) {
+  const [choice, setChoice] = useState(rejectionReasons[0]);
+  const [otherReason, setOtherReason] = useState('');
+  const reason = choice === 'other' ? otherReason.trim() : choice;
+  const refunds = order.paymentMethod === 'STRIPE' && (order.paymentStatus === 'PAID' || order.paymentStatus === 'PARTIALLY_REFUNDED');
+  return (
+    <Modal title={action === 'REJECT' ? 'Reject this order?' : 'Cancel this order?'} eyebrow={`Order ${order.id.slice(0, 8).toUpperCase()}`} onClose={onClose}>
+      <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); if (reason.length >= 3) onConfirm(reason); }}>
+        <p className="text-sm text-slate-600">
+          The customer is notified with the reason you choose.{refunds ? ' Their card payment is refunded in full automatically.' : ''} This cannot be undone.
+        </p>
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-bold text-slate-700">Reason</legend>
+          {[...rejectionReasons, 'other'].map((option) => (
+            <label key={option} className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 text-sm ${choice === option ? 'border-brand bg-cream' : 'border-slate-200'}`}>
+              <input type="radio" name="cancel-reason" className="mt-0.5" checked={choice === option} onChange={() => setChoice(option)} />
+              <span>{option === 'other' ? 'Another reason' : option}</span>
+            </label>
+          ))}
+        </fieldset>
+        {choice === 'other' && (
+          <label className="block text-sm font-bold text-slate-700">Tell the customer why
+            <textarea className="field mt-1 min-h-20 !mb-0" required minLength={3} maxLength={300} value={otherReason} onChange={(event) => setOtherReason(event.target.value)} />
+          </label>
+        )}
+        <div className="flex flex-col-reverse gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:justify-end">
+          <button type="button" className="rounded-xl px-5 py-3 text-sm font-bold text-slate-600 hover:bg-slate-100" onClick={onClose} disabled={busy}>Keep order</button>
+          <button type="submit" className="rounded-xl bg-red-600 px-5 py-3 text-sm font-bold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60" disabled={busy || reason.length < 3}>{busy ? 'Cancelling…' : action === 'REJECT' ? 'Reject order' : 'Cancel order'}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -201,42 +370,69 @@ function OrderStat({ label, value, note, tone }: { label: string; value: string;
 function RestaurantOrderCard({
   order,
   busyId,
+  now,
   onAction,
 }: {
   order: RestaurantOrder;
   busyId: string;
-  onAction: (order: RestaurantOrder, action: 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY') => void;
+  now: number;
+  onAction: (order: RestaurantOrder, action: OwnerOrderAction) => void;
 }) {
   const actions = ownerOrderActions[order.status] || [];
   const paymentDetail = [paymentStatusNote(order.paymentStatus), disputeStatusNote(order.disputeStatus)].filter(Boolean).join(' · ');
+  const refundedCard = order.paymentMethod === 'STRIPE' && (order.paymentStatus === 'REFUNDED' || order.paymentStatus === 'REFUND_PENDING') && order.status !== 'CANCELLED';
+  const acceptByMs = order.acceptBy ? new Date(order.acceptBy).getTime() - now : null;
+  const placedAt = order.paidAt || order.createdAt;
+  const isNew = order.status === 'PENDING';
   return (
-    <article className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-slate-200 sm:p-6">
+    <article className={`rounded-3xl bg-white p-5 shadow-sm ring-1 sm:p-6 ${isNew ? 'ring-2 ring-amber-400' : 'ring-slate-200'}`}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Order {order.id.slice(0, 8).toUpperCase()}</p>
-          <p className="mt-1 text-sm text-slate-500">{formatOrderDate(order.createdAt)}</p>
+          <p className="mt-1 text-sm text-slate-500">{formatOrderDate(placedAt)} · {timeAgo(placedAt, now)}</p>
         </div>
         <div className="flex items-center gap-3">
-          <span className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wider ${ownerOrderStatusStyles[order.status] || 'bg-slate-100 text-slate-700'}`}>{order.status.replace('_', ' ')}</span>
+          <span className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wider ${ownerOrderStatusStyles[order.status] || 'bg-slate-100 text-slate-700'}`}>{ownerOrderStatusLabels[order.status] || order.status.replace(/_/g, ' ')}</span>
           <span className="text-lg font-black text-brand">{formatMoney(order.totalCents)}</span>
         </div>
       </div>
-      <p className="mt-2 text-sm font-semibold text-slate-600">Payment: {paymentMethodLabel(order.paymentMethod)}{paymentDetail ? ` · ${paymentDetail}` : ''}</p>
-      <div className="mt-5 grid gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2">
-        <p className="text-sm text-slate-600"><span className="font-bold text-ink">Customer.</span> {order.customerName}{order.customerPhone ? ` · ${order.customerPhone}` : ''}</p>
-        <p className="text-sm text-slate-600"><span className="font-bold text-ink">Deliver to.</span> {order.deliveryAddress?.recipientName ? `${order.deliveryAddress.recipientName} · ` : ''}{formatDeliveryAddress(order.deliveryAddress)}</p>
-      </div>
-      <ul className="mt-4 space-y-1 text-sm text-slate-600">
-        {order.items.map((item, index) => <li key={`${order.id}-${item.itemName}-${index}`} className="flex justify-between gap-4"><span>{item.quantity} × {item.itemName}</span><span className="font-semibold text-ink">{formatMoney(item.lineTotalCents)}</span></li>)}
+      {isNew && acceptByMs !== null && (
+        <p className={`mt-3 rounded-xl px-3 py-2 text-sm font-bold ${acceptByMs < 15 * 60_000 ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-900'}`}>
+          {acceptByMs > 0 ? `Accept within ${durationLabel(acceptByMs)}, or it is cancelled automatically.` : 'This order is being cancelled because it was not accepted in time.'}
+        </p>
+      )}
+      {refundedCard && <p className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-sm font-bold text-red-700">The card payment for this order was refunded. Do not prepare it; reject or cancel it instead.</p>}
+      <p className="mt-2 text-sm font-semibold text-slate-600">Payment: {paymentMethodLabel(order.paymentMethod)}{order.paymentMethod === 'CASH' ? ` · rider collects ${formatMoney(order.totalCents)}` : ''}{paymentDetail ? ` · ${paymentDetail}` : ''}</p>
+      <ul className="mt-4 space-y-2 rounded-2xl bg-cream/60 p-4 text-sm text-slate-700">
+        {order.items.map((item, index) => (
+          <li key={`${order.id}-${item.itemName}-${index}`} className="flex justify-between gap-4">
+            <span>
+              <span className="text-base font-black text-ink">{item.quantity} × {item.itemName}</span>
+              {item.selections && item.selections.length > 0 && (
+                <span className="mt-0.5 block text-sm text-slate-600">
+                  {item.selections.map((selection) => `${selection.type === 'add_on' ? '+ ' : ''}${selection.name}`).join(' · ')}
+                </span>
+              )}
+            </span>
+            <span className="shrink-0 font-semibold text-ink">{formatMoney(item.lineTotalCents)}</span>
+          </li>
+        ))}
+        {order.discountCents > 0 && <li className="flex justify-between gap-4 border-t border-sage pt-2 text-slate-500"><span>Discount{order.couponCode ? ` (${order.couponCode})` : ''}</span><span>−{formatMoney(order.discountCents)}</span></li>}
       </ul>
+      <div className="mt-4 grid gap-3 text-sm text-slate-600 sm:grid-cols-2">
+        <p><span className="font-bold text-ink">Customer.</span> {order.customerName}{order.customerPhone ? <> · <a className="font-semibold text-brand underline" href={`tel:${order.customerPhone.replace(/[^\d+]/g, '')}`}>{order.customerPhone}</a></> : ''}</p>
+        <p><span className="font-bold text-ink">Deliver to.</span> {order.deliveryAddress?.recipientName ? `${order.deliveryAddress.recipientName} · ` : ''}{formatDeliveryAddress(order.deliveryAddress)}</p>
+        {order.riderName && <p className="sm:col-span-2"><span className="font-bold text-ink">Rider.</span> {order.riderName}{order.pickedUpAt ? ` · picked up ${formatOrderDate(order.pickedUpAt)}` : ''}</p>}
+      </div>
       {actions.length > 0 && <div className="mt-5 flex flex-col gap-3 sm:flex-row">
         {actions.map(({ action, label }) => {
           const actionBusy = busyId === `${order.id}:${action}`;
+          const destructive = action === 'REJECT' || action === 'CANCEL';
           return <button
             key={action}
             type="button"
-            className={`rounded-xl px-4 py-3 font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${action === 'REJECT' ? 'border border-red-200 text-red-700 hover:bg-red-50' : 'bg-brand text-white hover:bg-emerald-800'}`}
-            disabled={Boolean(busyId)}
+            className={`rounded-xl px-4 py-3 font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${destructive ? 'border border-red-200 text-red-700 hover:bg-red-50 sm:ml-auto' : 'bg-brand text-white hover:bg-emerald-800'}`}
+            disabled={Boolean(busyId) || (refundedCard && !destructive)}
             onClick={() => onAction(order, action)}
           >
             {actionBusy ? 'Updating…' : label}
@@ -260,7 +456,16 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [workspace, setWorkspace] = useState<'profile' | 'menu' | 'orders' | 'analytics'>('profile');
+  const [statusSaving, setStatusSaving] = useState(false);
+  // A kitchen display that reloads should come back to the order queue, not the profile form.
+  const [workspace, setWorkspaceState] = useState<'profile' | 'menu' | 'orders' | 'analytics'>(() => {
+    const saved = localStorage.getItem('ownerWorkspaceTab');
+    return saved === 'menu' || saved === 'orders' || saved === 'analytics' || saved === 'profile' ? saved : 'orders';
+  });
+  const setWorkspace = (view: 'profile' | 'menu' | 'orders' | 'analytics') => {
+    localStorage.setItem('ownerWorkspaceTab', view);
+    setWorkspaceState(view);
+  };
   const ownerTabRefs = useRef<Record<'profile' | 'menu' | 'orders' | 'analytics', HTMLButtonElement | null>>({
     profile: null,
     menu: null,
@@ -282,6 +487,7 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
       setRestaurant(null);
       setForm(emptyRestaurantForm());
       setCreating(true);
+      setWorkspace('profile');
       return;
     }
     localStorage.setItem('ownerRestaurantId', nextId);
@@ -323,10 +529,11 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
     setNotice(''); setError('');
   }
 
-  async function claimRestaurant(id: string) {
+  async function claimRestaurant(item: RestaurantSummary) {
+    if (!window.confirm(`Claim ${item.name}? It stays hidden from customers and closed until an administrator approves the claim.`)) return;
     setSwitching(true); setError('');
     try {
-      const response = await api<{ restaurant: RestaurantProfile }>(`/owner/restaurant/${id}/claim`, { method: 'POST' });
+      const response = await api<{ restaurant: RestaurantProfile }>(`/owner/restaurant/${item.id}/claim`, { method: 'POST' });
       await loadRestaurants(response.restaurant.id);
       setNotice(response.restaurant.listingStatus === 'PENDING'
         ? `${response.restaurant.name} is hidden from customers until an administrator approves the claim.`
@@ -336,6 +543,29 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
     } finally { setSwitching(false); }
   }
 
+  // Open, busy, and closed take effect at once for an existing restaurant, without saving
+  // (or re-validating) the rest of the profile form.
+  async function changeStatus(status: RestaurantForm['status']) {
+    if (!restaurant) {
+      setForm((current) => ({ ...current, status }));
+      return;
+    }
+    if (status === restaurant.status) return;
+    setStatusSaving(true); setError(''); setNotice('');
+    try {
+      const response = await api<{ restaurant: RestaurantProfile }>(ownerPath('/owner/restaurant/status', restaurant.id), {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      setRestaurant(response.restaurant);
+      setForm((current) => ({ ...current, status: response.restaurant.status }));
+      setRestaurants((current) => current.map((item) => (item.id === response.restaurant.id ? { ...item, status: response.restaurant.status } : item)));
+      setNotice(status === 'OPEN' ? 'You are open for orders.' : status === 'BUSY' ? 'Customers now see longer wait times.' : 'New orders are paused until you reopen.');
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to change the restaurant status.');
+    } finally { setStatusSaving(false); }
+  }
+
   function updateHour(day: string, key: keyof BusinessDay, value: string | boolean) {
     setForm((current) => ({
       ...current,
@@ -343,16 +573,18 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
     }));
   }
 
-  function readImage(event: ChangeEvent<HTMLInputElement>, field: 'logoUrl' | 'bannerUrl') {
+  async function readImage(event: ChangeEvent<HTMLInputElement>, field: 'logoUrl' | 'bannerUrl') {
     const file = event.target.files?.[0];
+    event.target.value = '';
     if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 900_000) {
-      setError('Please choose an image under 900 KB (JPG, PNG, or WebP).');
-      return;
+    setError('');
+    try {
+      // Phone photos are scaled down in the browser so they fit the upload limit.
+      const dataUrl = await prepareImageUpload(file, { maxDimension: field === 'bannerUrl' ? 1600 : 800 });
+      setForm((current) => ({ ...current, [field]: dataUrl }));
+    } catch (imageError) {
+      setError(imageErrorMessage(imageError));
     }
-    const reader = new FileReader();
-    reader.onload = () => setForm((current) => ({ ...current, [field]: String(reader.result) }));
-    reader.readAsDataURL(file);
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -416,7 +648,7 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
               {availableRestaurants.map((item) => <div key={item.id} className="flex items-center gap-3 rounded-2xl bg-white/10 p-3">
                 <div className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-xl bg-white/10 text-lg font-black text-emerald-200">{item.logoUrl ? <img src={item.logoUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1).toUpperCase()}</div>
                 <div className="min-w-0 flex-1"><p className="truncate font-bold">{item.name}</p><p className="text-xs text-slate-300">{item.city} · {item.menuItemCount} menu item{item.menuItemCount === 1 ? '' : 's'}</p></div>
-                <button type="button" className="shrink-0 rounded-lg bg-white px-3 py-2 text-xs font-black text-ink hover:bg-emerald-100 disabled:opacity-60" disabled={switching} onClick={() => void claimRestaurant(item.id)}>Manage</button>
+                <button type="button" className="shrink-0 rounded-lg bg-white px-3 py-2 text-xs font-black text-ink hover:bg-emerald-100 disabled:opacity-60" disabled={switching} onClick={() => void claimRestaurant(item)}>Claim</button>
               </div>)}
             </div>
           </div>}
@@ -427,8 +659,14 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
             <h1 className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">{workspace === 'analytics' ? 'Restaurant analytics' : workspace === 'orders' ? 'Order queue' : workspace === 'menu' ? 'Menu management' : restaurant ? 'Restaurant settings' : 'Set up your restaurant'}</h1>
             <p className="mt-2 max-w-xl text-slate-500">{workspace === 'analytics' ? 'Track revenue, order conversion, top-selling dishes, kitchen prep speed, and promotion performance.' : workspace === 'orders' ? 'Review new orders, move accepted meals through the kitchen, and prepare them for pickup.' : workspace === 'menu' ? 'Build a customer-ready menu with real prices, choices, availability, and scheduled promotions.' : 'Keep your storefront accurate so customers know exactly when and how to order.'}</p>
           </div>
-          {restaurant && <span className={`w-fit rounded-full px-3 py-1.5 text-sm font-bold ${statusTone[form.status]}`}>{form.status === 'OPEN' ? '● Open for orders' : form.status === 'BUSY' ? '● Busy right now' : '● Closed'}</span>}
+          {restaurant && <span className={`w-fit rounded-full px-3 py-1.5 text-sm font-bold ${statusTone[restaurant.status]}`}>{restaurant.status === 'OPEN' ? '● Open for orders' : restaurant.status === 'BUSY' ? '● Busy right now' : '● Closed'}</span>}
         </div>
+        {restaurant?.listingStatus === 'PENDING' && (
+          <p className="mb-6 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900" role="status"><span className="font-black">Waiting for approval.</span> Customers cannot see {restaurant.name} until an administrator approves the listing. You can finish the profile and menu in the meantime.</p>
+        )}
+        {restaurant?.listingStatus === 'REJECTED' && (
+          <p className="mb-6 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="status"><span className="font-black">Listing not approved.</span> {restaurant.name} is hidden from customers. Contact Mahbub support to find out what to change.</p>
+        )}
 
         <div
           role="tablist"
@@ -479,7 +717,7 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
               </div>
             )}
           </div>
-        ) : workspace === 'orders' ? restaurant ? <RestaurantOrders restaurantId={restaurant.id} /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Manage a restaurant to view orders</p><p className="mt-2 text-slate-500">Claim an existing restaurant or complete your restaurant profile first.</p></div> : workspace === 'profile' ? <form onSubmit={save} className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+        ) : workspace === 'orders' ? restaurant ? <RestaurantOrders key={restaurant.id} restaurantId={restaurant.id} restaurantName={restaurant.name} /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Manage a restaurant to view orders</p><p className="mt-2 text-slate-500">Claim an existing restaurant or complete your restaurant profile first.</p></div> : workspace === 'profile' ? <form onSubmit={save} className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="space-y-6">
             <section className="overflow-hidden rounded-3xl bg-white shadow-sm ring-1 ring-slate-200">
               <div className="relative h-44 bg-gradient-to-br from-brand via-emerald-700 to-teal-600">
@@ -521,12 +759,12 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
               <div className="mt-5 divide-y divide-slate-100">
                 {days.map((day) => {
                   const schedule = form.businessHours[day];
-                  return <div key={day} className="grid grid-cols-[1fr_auto] items-center gap-3 py-3 sm:grid-cols-[130px_1fr_1fr_auto]">
-                    <span className="font-bold text-slate-700">{day.slice(0, 3)}</span>
-                    <input className="field hidden !mb-0 sm:block" type="time" disabled={schedule.closed} value={schedule.open} onChange={(event) => updateHour(day, 'open', event.target.value)} />
-                    <input className="field hidden !mb-0 sm:block" type="time" disabled={schedule.closed} value={schedule.close} onChange={(event) => updateHour(day, 'close', event.target.value)} />
-                    <span className="text-sm text-slate-500 sm:hidden">{schedule.closed ? 'Closed' : `${schedule.open} – ${schedule.close}`}</span>
-                    <label className="flex items-center gap-2 text-sm font-semibold text-slate-600"><input type="checkbox" checked={Boolean(schedule.closed)} onChange={(event) => updateHour(day, 'closed', event.target.checked)} /> Closed</label>
+                  return <div key={day} className="grid grid-cols-[3rem_1fr_1fr] items-center gap-x-3 gap-y-2 py-3 sm:grid-cols-[130px_1fr_1fr_auto]">
+                    <span className="font-bold text-slate-700" id={`hours-${day}`}>{day.slice(0, 3)}</span>
+                    <input className="field !mb-0 !px-2 sm:!px-3" type="time" aria-label={`${day} opening time`} disabled={schedule.closed} value={schedule.open} onChange={(event) => updateHour(day, 'open', event.target.value)} />
+                    <input className="field !mb-0 !px-2 sm:!px-3" type="time" aria-label={`${day} closing time`} disabled={schedule.closed} value={schedule.close} onChange={(event) => updateHour(day, 'close', event.target.value)} />
+                    <label className="col-span-3 flex items-center gap-2 text-sm font-semibold text-slate-600 sm:col-span-1"><input type="checkbox" checked={Boolean(schedule.closed)} aria-label={`Closed on ${day}`} onChange={(event) => updateHour(day, 'closed', event.target.checked)} /> Closed</label>
+                    {!schedule.closed && schedule.open === schedule.close && <p className="col-span-3 text-xs font-semibold text-amber-700 sm:col-span-4">Opening and closing times are the same, so customers see this day as closed.</p>}
                   </div>;
                 })}
               </div>
@@ -537,8 +775,9 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
             <section className="rounded-3xl bg-ink p-6 text-white shadow-sm">
               <p className="text-xs font-bold uppercase tracking-[.18em] text-emerald-200">Order availability</p>
               <h2 className="mt-2 text-xl font-black">Current restaurant status</h2>
-              <div className="mt-5 grid gap-2">
-                {(['OPEN', 'BUSY', 'CLOSED'] as const).map((status) => <button key={status} type="button" onClick={() => setForm({ ...form, status })} className={`rounded-xl border px-4 py-3 text-left text-sm font-bold transition ${form.status === status ? 'border-emerald-300 bg-emerald-400 text-ink' : 'border-white/15 text-white hover:bg-white/10'}`}>
+              {restaurant && <p className="mt-1 text-xs text-slate-300">Changes apply immediately.</p>}
+              <div className="mt-5 grid gap-2" role="group" aria-label="Restaurant status">
+                {(['OPEN', 'BUSY', 'CLOSED'] as const).map((status) => <button key={status} type="button" aria-pressed={form.status === status} disabled={statusSaving} onClick={() => void changeStatus(status)} className={`rounded-xl border px-4 py-3 text-left text-sm font-bold transition disabled:cursor-wait disabled:opacity-70 ${form.status === status ? 'border-emerald-300 bg-emerald-400 text-ink' : 'border-white/15 text-white hover:bg-white/10'}`}>
                   {status === 'OPEN' ? 'Open — accepting orders' : status === 'BUSY' ? 'Busy — longer wait times' : 'Closed — pause new orders'}
                 </button>)}
               </div>
@@ -549,9 +788,7 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
                 <label className="block text-sm font-bold text-slate-700">Delivery radius
                   <div className="relative mt-1"><input className="field !mb-0 !pr-12" type="number" min="1" max="50" step="0.5" value={form.deliveryRadiusKm} onChange={(event) => setForm({ ...form, deliveryRadiusKm: Number(event.target.value) })} /><span className="absolute right-4 top-3 text-sm text-slate-500">km</span></div>
                 </label>
-                <label className="block text-sm font-bold text-slate-700">Minimum order
-                  <div className="relative mt-1"><span className="absolute left-4 top-3 text-sm text-slate-500">RM</span><input className="field !mb-0 !pl-12" type="number" min="0" max="1000" step="0.5" value={(form.minimumOrderCents / 100).toFixed(2)} onChange={(event) => setForm({ ...form, minimumOrderCents: Math.round(Number(event.target.value) * 100) })} /></div>
-                </label>
+                <MoneyInput label="Minimum order" cents={form.minimumOrderCents} max={1000} onChange={(minimumOrderCents) => setForm({ ...form, minimumOrderCents })} />
               </div>
             </section>
             {error && <p className="rounded-2xl bg-red-50 p-4 text-sm font-medium text-red-700">{error}</p>}
@@ -559,7 +796,7 @@ export function RestaurantDashboard({ user, onSignOut }: { user: CustomerUser; o
             <button className="w-full rounded-2xl bg-brand px-5 py-4 font-bold text-white shadow-sm transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60" disabled={saving}>{saving ? 'Saving settings…' : restaurant ? 'Save changes' : 'Create restaurant'}</button>
             {restaurant && <button type="button" className="w-full text-sm font-bold text-slate-500 hover:text-ink" onClick={() => setForm(profileToForm(restaurant))}>Discard unsaved changes</button>}
           </aside>
-        </form> : restaurant ? <MenuManager restaurantId={restaurant.id} /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Create your restaurant profile first</p><p className="mt-2 text-slate-500">Save your restaurant details before adding categories and menu items.</p><button type="button" className="mt-5 rounded-xl bg-brand px-5 py-3 font-bold text-white" onClick={() => setWorkspace('profile')}>Complete restaurant profile</button></div>}
+        </form> : restaurant ? <MenuManager key={restaurant.id} restaurantId={restaurant.id} /> : <div className="rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm"><p className="text-lg font-black">Create your restaurant profile first</p><p className="mt-2 text-slate-500">Save your restaurant details before adding categories and menu items.</p><button type="button" className="mt-5 rounded-xl bg-brand px-5 py-3 font-bold text-white" onClick={() => setWorkspace('profile')}>Complete restaurant profile</button></div>}
       </main>
     </div>
   );
@@ -634,11 +871,24 @@ function currentDiscountedPrice(item: ManagedMenuItem) {
     : Math.max(0, item.basePriceCents - discount.value);
 }
 
+/** Mirrors the API's discount rules, so problems show before saving. */
+function discountProblem(discount: MenuDiscount | null, basePriceCents: number) {
+  if (!discount) return '';
+  if (!discount.startsAt || Number.isNaN(new Date(discount.startsAt).getTime())) return 'Choose when the discount starts.';
+  if (discount.endsAt && Number.isNaN(new Date(discount.endsAt).getTime())) return 'The discount end time is not a valid date.';
+  if (discount.endsAt && new Date(discount.endsAt) <= new Date(discount.startsAt)) return 'Discount end time must be after its start time.';
+  if (!Number.isInteger(discount.value) || discount.value <= 0) return 'Enter a discount greater than zero.';
+  if (discount.discountType === 'PERCENTAGE' && discount.value > 100) return 'A percentage discount cannot be more than 100%.';
+  if (discount.discountType === 'FIXED_AMOUNT' && basePriceCents > 0 && discount.value >= basePriceCents) return 'A fixed discount must be less than the item price.';
+  return '';
+}
+
 
 function MenuManager({ restaurantId }: { restaurantId: string }) {
   const [categories, setCategories] = useState<MenuCategory[] | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [busyKey, setBusyKey] = useState('');
   const [categoryEditor, setCategoryEditor] = useState<{ category?: MenuCategory } | null>(null);
   const [itemEditor, setItemEditor] = useState<{ item?: ManagedMenuItem; categoryId: string } | null>(null);
 
@@ -652,32 +902,59 @@ function MenuManager({ restaurantId }: { restaurantId: string }) {
     }
   }
 
-  useEffect(() => { void loadMenu(); }, []);
+  // The parent remounts this component (key) when the owner switches restaurants.
+  useEffect(() => { void loadMenu(); }, [restaurantId]);
+
+  async function runOnce(key: string, task: () => Promise<void>) {
+    if (busyKey) return;
+    setBusyKey(key);
+    setError(''); setNotice('');
+    try { await task(); } finally { setBusyKey(''); }
+  }
 
   async function deleteCategory(category: MenuCategory) {
     if (!window.confirm(`Delete “${category.name}”? Categories with menu items cannot be deleted.`)) return;
-    try {
-      await api(ownerPath(`/owner/menu/categories/${category.id}`, restaurantId), { method: 'DELETE' });
-      setNotice('Category deleted.');
-      void loadMenu();
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to delete category.'); }
+    await runOnce(`category-${category.id}`, async () => {
+      try {
+        await api(ownerPath(`/owner/menu/categories/${category.id}`, restaurantId), { method: 'DELETE' });
+        setNotice('Category deleted.');
+        await loadMenu();
+      } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to delete category.'); }
+    });
   }
 
   async function deleteItem(item: ManagedMenuItem) {
-    if (!window.confirm(`Delete “${item.name}”? This cannot be undone.`)) return;
-    try {
-      await api(ownerPath(`/owner/menu/items/${item.id}`, restaurantId), { method: 'DELETE' });
-      setNotice('Menu item deleted.');
-      void loadMenu();
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to delete item.'); }
+    if (!window.confirm(`Delete “${item.name}”? This cannot be undone. To hide it for now, mark it sold out instead.`)) return;
+    await runOnce(`item-${item.id}`, async () => {
+      try {
+        await api(ownerPath(`/owner/menu/items/${item.id}`, restaurantId), { method: 'DELETE' });
+        setNotice('Menu item deleted.');
+        await loadMenu();
+      } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to delete item.'); }
+    });
+  }
+
+  async function toggleAvailability(item: ManagedMenuItem) {
+    await runOnce(`item-${item.id}`, async () => {
+      try {
+        await api(ownerPath(`/owner/menu/items/${item.id}/availability`, restaurantId), { method: 'PATCH', body: JSON.stringify({ isAvailable: !item.isAvailable }) });
+        setCategories((current) => (current || []).map((category) => ({
+          ...category,
+          items: category.items.map((entry) => (entry.id === item.id ? { ...entry, isAvailable: !item.isAvailable } : entry)),
+        })));
+        setNotice(item.isAvailable ? `${item.name} is marked sold out and hidden from customers.` : `${item.name} is back on the menu.`);
+      } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to change availability.'); }
+    });
   }
 
   async function notifyPromotion(item: ManagedMenuItem) {
     if (!window.confirm(`Notify customers about the promotion on “${item.name}”?`)) return;
-    try {
-      const response = await api<{ promotionRecipientCount: number }>(ownerPath(`/owner/menu/items/${item.id}/promotion/notify`, restaurantId), { method: 'POST' });
-      setNotice(`Promotion sent to ${response.promotionRecipientCount} customer${response.promotionRecipientCount === 1 ? '' : 's'}.`);
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to notify customers about this promotion.'); }
+    await runOnce(`item-${item.id}`, async () => {
+      try {
+        const response = await api<{ promotionRecipientCount: number }>(ownerPath(`/owner/menu/items/${item.id}/promotion/notify`, restaurantId), { method: 'POST' });
+        setNotice(`Promotion sent to ${response.promotionRecipientCount} customer${response.promotionRecipientCount === 1 ? '' : 's'}.`);
+      } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to notify customers about this promotion.'); }
+    });
   }
 
   const allItems = categories?.flatMap((category) => category.items) || [];
@@ -704,11 +981,11 @@ function MenuManager({ restaurantId }: { restaurantId: string }) {
             <div className="flex gap-2"><button type="button" className="rounded-lg px-3 py-2 text-sm font-bold text-slate-600 hover:bg-slate-100" onClick={() => setCategoryEditor({ category })}>Edit</button><button type="button" className="rounded-lg px-3 py-2 text-sm font-bold text-red-600 hover:bg-red-50" onClick={() => void deleteCategory(category)}>Delete</button><button type="button" className="rounded-xl bg-brand px-3 py-2 text-sm font-bold text-white hover:bg-emerald-800" onClick={() => setItemEditor({ categoryId: category.id })}>Add item</button></div>
           </div>
           {category.items.length === 0 ? <p className="p-6 text-sm text-slate-500">No menu items in this category yet.</p> : <div className="divide-y divide-slate-100">
-            {category.items.map((item) => <MenuItemRow key={item.id} item={item} onEdit={() => setItemEditor({ item, categoryId: category.id })} onDelete={() => void deleteItem(item)} onNotifyPromotion={() => void notifyPromotion(item)} />)}
+            {category.items.map((item) => <MenuItemRow key={item.id} item={item} busy={busyKey === `item-${item.id}`} onEdit={() => setItemEditor({ item, categoryId: category.id })} onDelete={() => void deleteItem(item)} onToggleAvailability={() => void toggleAvailability(item)} onNotifyPromotion={() => void notifyPromotion(item)} />)}
           </div>}
         </section>)}
       </div>}
-      {categoryEditor && <CategoryEditor restaurantId={restaurantId} category={categoryEditor.category} onClose={() => setCategoryEditor(null)} onSaved={(message) => { setCategoryEditor(null); setNotice(message); void loadMenu(); }} onError={setError} />}
+      {categoryEditor && <CategoryEditor restaurantId={restaurantId} category={categoryEditor.category} onClose={() => setCategoryEditor(null)} onSaved={(message) => { setCategoryEditor(null); setNotice(message); void loadMenu(); }} />}
       {itemEditor && <MenuItemEditor restaurantId={restaurantId} key={itemEditor.item?.id || `new-${itemEditor.categoryId}`} item={itemEditor.item} categoryId={itemEditor.categoryId} categories={categories || []} onClose={() => setItemEditor(null)} onSaved={(message) => { setItemEditor(null); setNotice(message); void loadMenu(); }} />}
     </div>
   );
@@ -720,31 +997,36 @@ function MenuStat({ label, value, note }: { label: string; value: string; note: 
 }
 
 
-function MenuItemRow({ item, onEdit, onDelete, onNotifyPromotion }: { item: ManagedMenuItem; onEdit: () => void; onDelete: () => void; onNotifyPromotion: () => void }) {
+function MenuItemRow({ item, busy, onEdit, onDelete, onToggleAvailability, onNotifyPromotion }: { item: ManagedMenuItem; busy: boolean; onEdit: () => void; onDelete: () => void; onToggleAvailability: () => void; onNotifyPromotion: () => void }) {
   const salePrice = currentDiscountedPrice(item);
   const discount = item.discount;
   const canNotifyPromotion = Boolean(discount?.isActive && (!discount.endsAt || new Date(discount.endsAt) > new Date()));
-  return <div className="flex gap-4 p-5 sm:items-center sm:px-6">
-    <div className="grid h-16 w-16 shrink-0 place-items-center overflow-hidden rounded-2xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1).toUpperCase()}</div>
-    <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><p className="font-black">{item.name}</p><span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${item.isAvailable ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>{item.isAvailable ? 'Available' : 'Unavailable'}</span>{salePrice < item.basePriceCents && <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-700">{discount?.discountType === 'PERCENTAGE' ? `${discount.value}% off` : 'Sale'}</span>}</div><p className="mt-1 line-clamp-1 text-sm text-slate-500">{item.description || 'No description yet.'}</p><p className="mt-2 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min prep · {item.variations.length} variation group{item.variations.length === 1 ? '' : 's'} · {item.addOnGroups.length} add-on group{item.addOnGroups.length === 1 ? '' : 's'}</p></div>
-    <div className="hidden text-right sm:block"><p className="font-black text-brand">{money.format(salePrice / 100)}</p>{salePrice < item.basePriceCents && <p className="text-xs text-slate-400 line-through">{money.format(item.basePriceCents / 100)}</p>}</div>
-    <div className="flex shrink-0 flex-col gap-1">{canNotifyPromotion && <button type="button" className="rounded-lg px-2 py-1.5 text-sm font-bold text-amber-700 hover:bg-amber-50" onClick={onNotifyPromotion}>Notify customers</button>}<button type="button" className="rounded-lg px-2 py-1.5 text-sm font-bold text-brand hover:bg-sage" onClick={onEdit}>Edit</button><button type="button" className="rounded-lg px-2 py-1.5 text-sm font-bold text-red-600 hover:bg-red-50" onClick={onDelete}>Delete</button></div>
+  return <div className={`flex flex-wrap gap-4 p-5 sm:flex-nowrap sm:items-center sm:px-6 ${item.isAvailable ? '' : 'bg-slate-50'}`}>
+    <div className={`grid h-16 w-16 shrink-0 place-items-center overflow-hidden rounded-2xl bg-sage font-black text-brand ${item.isAvailable ? '' : 'opacity-60 grayscale'}`}>{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1).toUpperCase()}</div>
+    <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><p className="font-black">{item.name}</p><span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${item.isAvailable ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'}`}>{item.isAvailable ? 'Available' : 'Sold out'}</span>{salePrice < item.basePriceCents && <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-700">{discount?.discountType === 'PERCENTAGE' ? `${discount.value}% off` : 'Sale'}</span>}</div><p className="mt-1 line-clamp-1 text-sm text-slate-500">{item.description || 'No description yet.'}</p><p className="mt-1 text-sm font-black text-brand">{money.format(salePrice / 100)}{salePrice < item.basePriceCents && <span className="ml-2 text-xs font-normal text-slate-400 line-through">{money.format(item.basePriceCents / 100)}</span>}</p><p className="mt-1 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min prep · {item.variations.length} variation group{item.variations.length === 1 ? '' : 's'} · {item.addOnGroups.length} add-on group{item.addOnGroups.length === 1 ? '' : 's'}</p></div>
+    <div className="flex w-full shrink-0 flex-wrap gap-1 sm:w-auto sm:flex-col">
+      <button type="button" disabled={busy} className={`rounded-lg px-2 py-1.5 text-sm font-bold disabled:opacity-50 ${item.isAvailable ? 'text-slate-700 hover:bg-slate-100' : 'text-emerald-800 hover:bg-emerald-50'}`} onClick={onToggleAvailability}>{item.isAvailable ? 'Mark sold out' : 'Back in stock'}</button>
+      {canNotifyPromotion && <button type="button" disabled={busy} className="rounded-lg px-2 py-1.5 text-sm font-bold text-amber-700 hover:bg-amber-50 disabled:opacity-50" onClick={onNotifyPromotion}>Notify customers</button>}
+      <button type="button" disabled={busy} className="rounded-lg px-2 py-1.5 text-sm font-bold text-brand hover:bg-sage disabled:opacity-50" onClick={onEdit}>Edit</button>
+      <button type="button" disabled={busy} className="rounded-lg px-2 py-1.5 text-sm font-bold text-red-600 hover:bg-red-50 disabled:opacity-50" onClick={onDelete}>Delete</button>
+    </div>
   </div>;
 }
 
 
-function CategoryEditor({ restaurantId, category, onClose, onSaved, onError }: { restaurantId: string; category?: MenuCategory; onClose: () => void; onSaved: (message: string) => void; onError: (message: string) => void }) {
+function CategoryEditor({ restaurantId, category, onClose, onSaved }: { restaurantId: string; category?: MenuCategory; onClose: () => void; onSaved: (message: string) => void }) {
   const [form, setForm] = useState<MenuCategoryDraft>(category ? { name: category.name, description: category.description || '', isAvailable: category.isAvailable, displayOrder: category.displayOrder } : blankCategory());
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
   async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setSaving(true); onError('');
+    event.preventDefault(); setSaving(true); setError('');
     try {
       await api(ownerPath(category ? `/owner/menu/categories/${category.id}` : '/owner/menu/categories', restaurantId), { method: category ? 'PUT' : 'POST', body: JSON.stringify(form) });
       onSaved(category ? 'Category updated.' : 'Category created.');
-    } catch (requestError) { onError(requestError instanceof Error ? requestError.message : 'Unable to save category.'); } finally { setSaving(false); }
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : 'Unable to save category.'); } finally { setSaving(false); }
   }
   return <Modal title={category ? 'Edit menu category' : 'New menu category'} onClose={onClose}>
-    <form onSubmit={save} className="space-y-4"><label className="block text-sm font-bold text-slate-700">Category name<input className="field mt-1 !mb-0" required value={form.name} placeholder="e.g. Signature Mains" onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Short description <span className="font-normal text-slate-400">(optional)</span><textarea className="field mt-1 min-h-20 !mb-0" maxLength={300} value={form.description} placeholder="A short introduction for this category" onChange={(event) => setForm({ ...form, description: event.target.value })} /></label><div className="grid grid-cols-2 gap-4"><label className="block text-sm font-bold text-slate-700">Display order<input className="field mt-1 !mb-0" type="number" min="0" value={form.displayOrder} onChange={(event) => setForm({ ...form, displayOrder: Number(event.target.value) })} /></label><label className="flex items-center gap-2 self-end pb-3 text-sm font-bold text-slate-700"><input type="checkbox" checked={form.isAvailable} onChange={(event) => setForm({ ...form, isAvailable: event.target.checked })} /> Visible to customers</label></div><ModalActions saving={saving} submitLabel={category ? 'Save category' : 'Create category'} onClose={onClose} /></form>
+    <form onSubmit={save} className="space-y-4"><label className="block text-sm font-bold text-slate-700">Category name<input className="field mt-1 !mb-0" required minLength={2} maxLength={80} value={form.name} placeholder="e.g. Signature Mains" onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Short description <span className="font-normal text-slate-400">(optional)</span><textarea className="field mt-1 min-h-20 !mb-0" maxLength={300} value={form.description} placeholder="A short introduction for this category" onChange={(event) => setForm({ ...form, description: event.target.value })} /></label><div className="grid grid-cols-2 gap-4"><label className="block text-sm font-bold text-slate-700">Display order<input className="field mt-1 !mb-0" type="number" min="0" value={form.displayOrder} onChange={(event) => setForm({ ...form, displayOrder: Number(event.target.value) })} /></label><label className="flex items-center gap-2 self-end pb-3 text-sm font-bold text-slate-700"><input type="checkbox" checked={form.isAvailable} onChange={(event) => setForm({ ...form, isAvailable: event.target.checked })} /> Visible to customers</label></div>{error && <p className="rounded-xl bg-red-50 p-4 text-sm font-medium text-red-700" role="alert">{error}</p>}<ModalActions saving={saving} submitLabel={category ? 'Save category' : 'Create category'} onClose={onClose} /></form>
   </Modal>;
 }
 
@@ -755,19 +1037,27 @@ function MenuItemEditor({ restaurantId, item, categoryId, categories, onClose, o
   const [error, setError] = useState('');
 
   function updateGroups(key: 'variations' | 'addOnGroups', groups: MenuChoiceGroup[]) { setForm((current) => ({ ...current, [key]: groups })); }
-  function readImage(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]; if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 900_000) { setError('Use a JPG, PNG, or WebP image under 900 KB.'); return; }
-    const reader = new FileReader(); reader.onload = () => setForm((current) => ({ ...current, imageUrl: String(reader.result) })); reader.readAsDataURL(file);
+  async function readImage(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setError('');
+    try {
+      const dataUrl = await prepareImageUpload(file, { maxDimension: 1200 });
+      setForm((current) => ({ ...current, imageUrl: dataUrl }));
+    } catch (imageError) { setError(imageErrorMessage(imageError)); }
   }
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setError('');
-    const invalidGroup = [...form.variations, ...form.addOnGroups].some((group) => !group.name.trim() || group.options.some((option) => !option.name.trim()) || group.minSelections > group.maxSelections || (group.isRequired && group.minSelections === 0));
+    const invalidGroup = [...form.variations, ...form.addOnGroups].find((group) => !group.name.trim() || group.options.some((option) => !option.name.trim()) || group.minSelections > group.maxSelections || (group.isRequired && group.minSelections === 0));
     if (invalidGroup) { setError('Each choice group needs a name, named options, and valid selection limits.'); return; }
-    if (form.discount && form.discount.endsAt && new Date(form.discount.endsAt) <= new Date(form.discount.startsAt)) { setError('Discount end time must be after its start time.'); return; }
+    const unreachableGroup = [...form.variations, ...form.addOnGroups].find((group) => group.minSelections > group.options.filter((option) => option.isAvailable).length);
+    if (unreachableGroup) { setError(`“${unreachableGroup.name}” needs at least ${unreachableGroup.minSelections} available option${unreachableGroup.minSelections === 1 ? '' : 's'}, or customers can never order this item.`); return; }
+    const discountError = discountProblem(form.discount, form.basePriceCents);
+    if (discountError) { setError(discountError); return; }
     setSaving(true);
-    const payload = { ...form, discount: form.discount ? { ...form.discount, startsAt: new Date(form.discount.startsAt).toISOString(), endsAt: form.discount.endsAt ? new Date(form.discount.endsAt).toISOString() : null } : null };
     try {
+      const payload = { ...form, discount: form.discount ? { ...form.discount, startsAt: new Date(form.discount.startsAt).toISOString(), endsAt: form.discount.endsAt ? new Date(form.discount.endsAt).toISOString() : null } : null };
       const response = await api<{ promotionRecipientCount?: number }>(ownerPath(item ? `/owner/menu/items/${item.id}` : '/owner/menu/items', restaurantId), { method: item ? 'PUT' : 'POST', body: JSON.stringify(payload) });
       const baseMessage = item ? 'Menu item updated.' : 'Menu item added to your catalogue.';
       const promotionMessage = response.promotionRecipientCount
@@ -788,22 +1078,50 @@ function MenuItemEditor({ restaurantId, item, categoryId, categories, onClose, o
 }
 
 
-function MoneyInput({ label, cents, onChange }: { label: string; cents: number; onChange: (cents: number) => void }) {
-  return <label className="block text-sm font-bold text-slate-700">{label}<div className="relative mt-1"><span className="absolute left-4 top-3 text-sm text-slate-500">RM</span><input className="field !mb-0 !pl-12" type="number" min="0" max="10000" step="0.01" value={(cents / 100).toFixed(2)} onChange={(event) => onChange(Math.round(Number(event.target.value) * 100))} /></div></label>;
+function MoneyInput({ label, cents, onChange, max = 10000 }: { label: string; cents: number; onChange: (cents: number) => void; max?: number }) {
+  // The field keeps the text being typed, so "15.9" is not reformatted to "15.90" mid-keystroke
+  // (which made some prices impossible to type). It tidies up when the field loses focus.
+  const [text, setText] = useState(() => (cents / 100).toFixed(2));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) setText((cents / 100).toFixed(2));
+  }, [cents, focused]);
+  const input = (
+    <div className="relative mt-1">
+      <span className="absolute left-4 top-3 text-sm text-slate-500">RM</span>
+      <input
+        className="field !mb-0 !pl-12"
+        type="text"
+        inputMode="decimal"
+        aria-label={label ? undefined : 'Price in ringgit'}
+        value={text}
+        onFocus={() => setFocused(true)}
+        onBlur={() => { setFocused(false); setText((cents / 100).toFixed(2)); }}
+        onChange={(event) => {
+          const next = event.target.value.replace(/[^\d.]/g, '');
+          if (!/^\d*(\.\d{0,2})?$/.test(next)) return;
+          setText(next);
+          const value = Math.min(max, Number(next || 0));
+          if (Number.isFinite(value)) onChange(Math.round(value * 100));
+        }}
+      />
+    </div>
+  );
+  return label ? <label className="block text-sm font-bold text-slate-700">{label}{input}</label> : input;
 }
 
 
 function ChoiceGroupEditor({ title, description, groups, onChange }: { title: string; description: string; groups: MenuChoiceGroup[]; onChange: (groups: MenuChoiceGroup[]) => void }) {
   function updateGroup(index: number, changes: Partial<MenuChoiceGroup>) { onChange(groups.map((group, groupIndex) => groupIndex === index ? { ...group, ...changes } : group)); }
   function updateOption(groupIndex: number, optionIndex: number, changes: Partial<MenuOption>) { onChange(groups.map((group, index) => index === groupIndex ? { ...group, options: group.options.map((option, optionIndexValue) => optionIndexValue === optionIndex ? { ...option, ...changes } : option) } : group)); }
-  return <section className="rounded-2xl border border-slate-200 p-5"><div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Customer choices</p><h3 className="mt-1 text-lg font-black">{title}</h3><p className="mt-1 text-sm text-slate-500">{description}</p></div><button type="button" className="rounded-xl border border-brand px-3 py-2 text-sm font-bold text-brand hover:bg-sage" onClick={() => onChange([...groups, blankChoiceGroup()])}>Add group</button></div>{groups.length === 0 ? <p className="mt-5 rounded-xl bg-slate-50 p-4 text-sm text-slate-500">No {title.toLowerCase()} yet.</p> : <div className="mt-5 space-y-4">{groups.map((group, groupIndex) => <div key={groupIndex} className="rounded-xl bg-slate-50 p-4"><div className="grid gap-3 sm:grid-cols-[1fr_105px_105px_auto]"><label className="block text-sm font-bold text-slate-700">Group name<input className="field mt-1 !mb-0" value={group.name} placeholder={title === 'Variations' ? 'e.g. Choose your size' : 'e.g. Extras'} onChange={(event) => updateGroup(groupIndex, { name: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Min<select className="field mt-1 !mb-0 bg-white" value={group.minSelections} onChange={(event) => updateGroup(groupIndex, { minSelections: Number(event.target.value) })}>{[0, 1, 2, 3, 4, 5].map((value) => <option key={value} value={value}>{value}</option>)}</select></label><label className="block text-sm font-bold text-slate-700">Max<select className="field mt-1 !mb-0 bg-white" value={group.maxSelections} onChange={(event) => updateGroup(groupIndex, { maxSelections: Number(event.target.value) })}>{[1, 2, 3, 4, 5, 6].map((value) => <option key={value} value={value}>{value}</option>)}</select></label><button type="button" className="self-end rounded-lg px-2 py-3 text-sm font-bold text-red-600 hover:bg-red-100" onClick={() => onChange(groups.filter((_, index) => index !== groupIndex))}>Remove</button></div><label className="mt-3 flex items-center gap-2 text-sm font-bold text-slate-700"><input type="checkbox" checked={group.isRequired} onChange={(event) => updateGroup(groupIndex, { isRequired: event.target.checked, minSelections: event.target.checked && group.minSelections === 0 ? 1 : group.minSelections })} /> Required choice</label><div className="mt-4 space-y-2">{group.options.map((option, optionIndex) => <div key={optionIndex} className="grid gap-2 sm:grid-cols-[1fr_130px_auto_auto]"><input className="field !mb-0" value={option.name} placeholder="Option name" onChange={(event) => updateOption(groupIndex, optionIndex, { name: event.target.value })} /><MoneyInput label="" cents={option.priceCents} onChange={(priceCents) => updateOption(groupIndex, optionIndex, { priceCents })} /><label className="flex items-center gap-2 self-center text-xs font-bold text-slate-600"><input type="checkbox" checked={option.isAvailable} onChange={(event) => updateOption(groupIndex, optionIndex, { isAvailable: event.target.checked })} /> Available</label><button type="button" className="rounded-lg px-2 text-sm font-bold text-red-600 hover:bg-red-100" disabled={group.options.length === 1} onClick={() => updateGroup(groupIndex, { options: group.options.filter((_, index) => index !== optionIndex) })}>×</button></div>)}<button type="button" className="mt-1 text-sm font-bold text-brand hover:underline" onClick={() => updateGroup(groupIndex, { options: [...group.options, blankOption()] })}>+ Add option</button></div></div>)}</div>}</section>;
+  return <section className="rounded-2xl border border-slate-200 p-5"><div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Customer choices</p><h3 className="mt-1 text-lg font-black">{title}</h3><p className="mt-1 text-sm text-slate-500">{description}</p></div><button type="button" className="rounded-xl border border-brand px-3 py-2 text-sm font-bold text-brand hover:bg-sage" onClick={() => onChange([...groups, blankChoiceGroup()])}>Add group</button></div>{groups.length === 0 ? <p className="mt-5 rounded-xl bg-slate-50 p-4 text-sm text-slate-500">No {title.toLowerCase()} yet.</p> : <div className="mt-5 space-y-4">{groups.map((group, groupIndex) => <div key={groupIndex} className="rounded-xl bg-slate-50 p-4"><div className="grid gap-3 sm:grid-cols-[1fr_105px_105px_auto]"><label className="block text-sm font-bold text-slate-700">Group name<input className="field mt-1 !mb-0" value={group.name} placeholder={title === 'Variations' ? 'e.g. Choose your size' : 'e.g. Extras'} onChange={(event) => updateGroup(groupIndex, { name: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Min<select className="field mt-1 !mb-0 bg-white" value={group.minSelections} onChange={(event) => updateGroup(groupIndex, { minSelections: Number(event.target.value) })}>{[0, 1, 2, 3, 4, 5].map((value) => <option key={value} value={value}>{value}</option>)}</select></label><label className="block text-sm font-bold text-slate-700">Max<select className="field mt-1 !mb-0 bg-white" value={group.maxSelections} onChange={(event) => updateGroup(groupIndex, { maxSelections: Number(event.target.value) })}>{[1, 2, 3, 4, 5, 6].map((value) => <option key={value} value={value}>{value}</option>)}</select></label><button type="button" className="self-end rounded-lg px-2 py-3 text-sm font-bold text-red-600 hover:bg-red-100" onClick={() => onChange(groups.filter((_, index) => index !== groupIndex))}>Remove</button></div><label className="mt-3 flex items-center gap-2 text-sm font-bold text-slate-700"><input type="checkbox" checked={group.isRequired} onChange={(event) => updateGroup(groupIndex, { isRequired: event.target.checked, minSelections: event.target.checked ? Math.max(1, group.minSelections) : 0 })} /> Required choice</label><div className="mt-4 space-y-2">{group.options.map((option, optionIndex) => <div key={optionIndex} className="grid gap-2 sm:grid-cols-[1fr_130px_auto_auto]"><input className="field !mb-0" value={option.name} placeholder="Option name" aria-label={`Option ${optionIndex + 1} name`} onChange={(event) => updateOption(groupIndex, optionIndex, { name: event.target.value })} /><MoneyInput label="" cents={option.priceCents} onChange={(priceCents) => updateOption(groupIndex, optionIndex, { priceCents })} /><label className="flex items-center gap-2 self-center text-xs font-bold text-slate-600"><input type="checkbox" checked={option.isAvailable} onChange={(event) => updateOption(groupIndex, optionIndex, { isAvailable: event.target.checked })} /> Available</label><button type="button" className="rounded-lg px-2 text-sm font-bold text-red-600 hover:bg-red-100" aria-label={`Remove option ${option.name || optionIndex + 1}`} disabled={group.options.length === 1} onClick={() => updateGroup(groupIndex, { options: group.options.filter((_, index) => index !== optionIndex) })}>×</button></div>)}<button type="button" className="mt-1 text-sm font-bold text-brand hover:underline" onClick={() => updateGroup(groupIndex, { options: [...group.options, blankOption()] })}>+ Add option</button></div></div>)}</div>}</section>;
 }
 
 
 function DiscountEditor({ discount, basePriceCents, onChange }: { discount: MenuDiscount | null; basePriceCents: number; onChange: (discount: MenuDiscount | null) => void }) {
   const enabled = Boolean(discount);
   const setEnabled = (value: boolean) => onChange(value ? { discountType: 'PERCENTAGE', value: 10, startsAt: localDateTime(), endsAt: null, isActive: true } : null);
-  return <section className="rounded-2xl border border-rose-100 bg-rose-50/50 p-5"><div className="flex items-start justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-rose-600">Promotion</p><h3 className="mt-1 text-lg font-black">Item discount</h3><p className="mt-1 text-sm text-slate-500">Set a live or scheduled promotional price for this item.</p></div><label className="flex items-center gap-2 text-sm font-bold text-slate-700"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Enable</label></div>{discount && <div className="mt-5 grid gap-4 sm:grid-cols-2"><label className="block text-sm font-bold text-slate-700">Discount type<select className="field mt-1 !mb-0 bg-white" value={discount.discountType} onChange={(event) => onChange({ ...discount, discountType: event.target.value as MenuDiscount['discountType'], value: event.target.value === 'PERCENTAGE' ? Math.min(discount.value, 100) : discount.value })}><option value="PERCENTAGE">Percentage off</option><option value="FIXED_AMOUNT">Fixed amount off</option></select></label>{discount.discountType === 'PERCENTAGE' ? <label className="block text-sm font-bold text-slate-700">Percentage<input className="field mt-1 !mb-0" type="number" min="1" max="100" value={discount.value} onChange={(event) => onChange({ ...discount, value: Number(event.target.value) })} /></label> : <MoneyInput label="Amount off" cents={discount.value} onChange={(value) => onChange({ ...discount, value })} />}<label className="block text-sm font-bold text-slate-700">Starts<input className="field mt-1 !mb-0" type="datetime-local" value={toLocalControlValue(discount.startsAt)} onChange={(event) => onChange({ ...discount, startsAt: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Ends <span className="font-normal text-slate-400">(optional)</span><input className="field mt-1 !mb-0" type="datetime-local" value={toLocalControlValue(discount.endsAt)} onChange={(event) => onChange({ ...discount, endsAt: event.target.value || null })} /></label><label className="flex items-center gap-2 text-sm font-bold text-slate-700 sm:col-span-2"><input type="checkbox" checked={discount.isActive} onChange={(event) => onChange({ ...discount, isActive: event.target.checked })} /> Promotion is active</label><p className="sm:col-span-2 rounded-xl bg-white px-4 py-3 text-sm font-bold text-rose-700">Customer price: {money.format((discount.discountType === 'PERCENTAGE' ? Math.max(0, Math.round(basePriceCents * (1 - discount.value / 100))) : Math.max(0, basePriceCents - discount.value)) / 100)}</p></div>}</section>;
+  return <section className="rounded-2xl border border-rose-100 bg-rose-50/50 p-5"><div className="flex items-start justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-rose-600">Promotion</p><h3 className="mt-1 text-lg font-black">Item discount</h3><p className="mt-1 text-sm text-slate-500">Set a live or scheduled promotional price for this item.</p></div><label className="flex items-center gap-2 text-sm font-bold text-slate-700"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Enable</label></div>{discount && <div className="mt-5 grid gap-4 sm:grid-cols-2"><label className="block text-sm font-bold text-slate-700">Discount type<select className="field mt-1 !mb-0 bg-white" value={discount.discountType} onChange={(event) => onChange({ ...discount, discountType: event.target.value as MenuDiscount['discountType'], value: event.target.value === 'PERCENTAGE' ? Math.min(discount.value, 100) : discount.value })}><option value="PERCENTAGE">Percentage off</option><option value="FIXED_AMOUNT">Fixed amount off</option></select></label>{discount.discountType === 'PERCENTAGE' ? <label className="block text-sm font-bold text-slate-700">Percentage<input className="field mt-1 !mb-0" type="number" min="1" max="100" value={discount.value} onChange={(event) => onChange({ ...discount, value: Number(event.target.value) })} /></label> : <MoneyInput label="Amount off" cents={discount.value} onChange={(value) => onChange({ ...discount, value })} />}<label className="block text-sm font-bold text-slate-700">Starts<input className="field mt-1 !mb-0" type="datetime-local" value={toLocalControlValue(discount.startsAt)} onChange={(event) => onChange({ ...discount, startsAt: event.target.value })} /></label><label className="block text-sm font-bold text-slate-700">Ends <span className="font-normal text-slate-400">(optional)</span><input className="field mt-1 !mb-0" type="datetime-local" value={toLocalControlValue(discount.endsAt)} onChange={(event) => onChange({ ...discount, endsAt: event.target.value || null })} /></label><label className="flex items-center gap-2 text-sm font-bold text-slate-700 sm:col-span-2"><input type="checkbox" checked={discount.isActive} onChange={(event) => onChange({ ...discount, isActive: event.target.checked })} /> Promotion is active</label><p className="sm:col-span-2 rounded-xl bg-white px-4 py-3 text-sm font-bold text-rose-700">Customer price: {money.format((discount.discountType === 'PERCENTAGE' ? Math.max(0, Math.round(basePriceCents * (1 - discount.value / 100))) : Math.max(0, basePriceCents - discount.value)) / 100)}</p>{discountProblem(discount, basePriceCents) && <p className="sm:col-span-2 rounded-xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700" role="alert">{discountProblem(discount, basePriceCents)}</p>}</div>}</section>;
 }
 
 

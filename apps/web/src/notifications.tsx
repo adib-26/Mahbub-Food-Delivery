@@ -115,9 +115,13 @@ function InlineError({ message }: { message: string }) {
   return message ? <p className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{message}</p> : null;
 }
 
-export function NotificationsPanel() {
+export function NotificationsPanel({ onUnreadCountChange }: { onUnreadCountChange?: (count: number) => void } = {}) {
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [unreadCount, setUnreadCount] = useState<number | null>(null);
+  // Keeps the bell badge in the account header in step with this list, once it has loaded.
+  useEffect(() => {
+    if (unreadCount !== null) onUnreadCountChange?.(unreadCount);
+  }, [unreadCount]);
   const [preferences, setPreferences] = useState<Preferences>(initialPreferences);
   const [phone, setPhone] = useState<string | null>(null);
   const [phoneDraft, setPhoneDraft] = useState('');
@@ -163,7 +167,7 @@ export function NotificationsPanel() {
     try {
       await api(`/notifications/${id}/read`, { method: 'PATCH' });
       setNotifications((current) => current.map((item) => item.id === id ? { ...item, readAt: new Date().toISOString() } : item));
-      setUnreadCount((current) => Math.max(0, current - 1));
+      setUnreadCount((current) => Math.max(0, (current ?? 1) - 1));
     } catch (requestError) { setError(errorMessage(requestError)); }
   }
 
@@ -178,9 +182,12 @@ export function NotificationsPanel() {
   async function savePreferences() {
     setSaving(true); setSaved(false); setError('');
     try {
+      // WhatsApp only stays on when the number on screen is the confirmed one. Sending the
+      // hidden toggle state would make the API reject the whole save.
+      const whatsappAvailable = phoneVerified && phoneDraft.trim() === (phone || '');
       const response = await api<{ preferences: Preferences; phone: string | null; phoneVerified?: boolean; whatsappConfigured?: boolean }>('/notification-preferences', {
         method: 'PUT',
-        body: JSON.stringify({ ...preferences, phone: phoneDraft.trim() || null }),
+        body: JSON.stringify({ ...preferences, smsEnabled: whatsappAvailable && preferences.smsEnabled, phone: phoneDraft.trim() || null }),
       });
       setPreferences(response.preferences);
       setPhone(response.phone);
@@ -248,7 +255,7 @@ export function NotificationsPanel() {
   return <div className="space-y-5">
     <section className="overflow-hidden rounded-3xl bg-ink p-6 text-white shadow-sm sm:p-7">
       <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end"><div><p className="text-xs font-bold uppercase tracking-[.18em] text-emerald-200">Notification system</p><h2 className="mt-2 text-3xl font-black tracking-tight">Stay in the loop</h2><p className="mt-2 max-w-xl text-sm leading-6 text-slate-300">Order progress, rider updates, and timely offers in one calm, reliable feed.</p></div><div className="flex items-center gap-3 rounded-2xl bg-white/10 px-4 py-3 text-sm"><span className="relative flex h-2.5 w-2.5"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-300 opacity-75" /><span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-300" /></span><span><strong className="block text-white">Live updates on</strong><span className="text-xs text-slate-300">Checking every 30 seconds</span></span></div></div>
-      <div className="mt-7 flex flex-wrap items-center gap-3 border-t border-white/10 pt-5"><div className="rounded-xl bg-white/10 px-3 py-2 text-sm"><span className="font-black text-emerald-200">{unreadCount}</span> unread</div>{unreadCount > 0 && <button type="button" className="rounded-xl px-3 py-2 text-sm font-bold text-emerald-200 hover:bg-white/10" onClick={() => void markAllRead()}>Mark all as read</button>}</div>
+      <div className="mt-7 flex flex-wrap items-center gap-3 border-t border-white/10 pt-5"><div className="rounded-xl bg-white/10 px-3 py-2 text-sm"><span className="font-black text-emerald-200">{unreadCount ?? 0}</span> unread</div>{(unreadCount ?? 0) > 0 && <button type="button" className="rounded-xl px-3 py-2 text-sm font-bold text-emerald-200 hover:bg-white/10" onClick={() => void markAllRead()}>Mark all as read</button>}</div>
     </section>
 
     <InlineError message={error} />

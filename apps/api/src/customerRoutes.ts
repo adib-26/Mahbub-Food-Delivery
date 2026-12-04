@@ -3,6 +3,7 @@ import {
   addOrderStatusEvent,
   couponLimitError,
   createOrderCheckoutSession,
+  customerOrderCancellationSchema,
   queueOrderNotification,
   GeocodeLookupError,
   OrderValidationError,
@@ -22,16 +23,19 @@ import {
   ensureLoyaltyRewardCoupons,
   ensureRestaurantCoordinates,
   expireCheckoutSession,
-  expireStalePendingOrders,
+  expireStalePendingOrdersIfDue,
   geocodeAddress,
   geocodeUserLimit,
   getStripe,
+  isRefundableCardPayment,
   isRestaurantWithinBusinessHours,
   isStripeConfigured,
   isWithinDeliveryRadius,
   pageAfter,
   pageLimitSchema,
   pool,
+  refundStripeOrder,
+  restoreLoyaltyRewardForOrder,
   reverseGeocode,
   router,
   sendGeocodeError,
@@ -181,9 +185,16 @@ router.patch('/addresses/:id/default', auth, async (req, res, next) => {
 
 router.get('/restaurants', auth, async (req, res, next) => {
   try {
-    const query = z.object({ limit: pageLimitSchema, cursor: z.string().trim().max(300).optional() }).parse(req.query);
+    const query = z.object({
+      limit: pageLimitSchema,
+      cursor: z.string().trim().max(300).optional(),
+      q: z.string().trim().max(80).optional(),
+    }).parse(req.query);
     const cursor = decodeCursor(query.cursor);
     if (query.cursor && !cursor) return res.status(400).json({ error: 'Invalid page cursor.' });
+    // Matches the restaurant name, city, or any cuisine tag. LIKE wildcards in the search
+    // text are escaped so they match literally.
+    const search = query.q ? `%${query.q.replace(/[\\%_]/g, (character) => `\\${character}`)}%` : null;
     const restaurants = await pool.query(
       `SELECT r.id, r.name, r.description, r.cuisine, r.cuisine_categories AS "cuisineCategories", r.business_hours AS "businessHours", r.city,
               r.logo_url AS "logoUrl", r.banner_url AS "bannerUrl",
@@ -193,12 +204,17 @@ router.get('/restaurants', auth, async (req, res, next) => {
        LEFT JOIN favorites f ON f.restaurant_id = r.id AND f.user_id = $1
        WHERE r.listing_status = 'APPROVED'
          AND ($2::text IS NULL OR (r.name, r.id) > ($2::text, $3::uuid))
+         AND ($5::text IS NULL OR r.name ILIKE $5 OR r.city ILIKE $5 OR r.cuisine ILIKE $5
+              OR EXISTS (SELECT 1 FROM unnest(r.cuisine_categories) AS tag WHERE tag ILIKE $5))
        ORDER BY r.name, r.id
        LIMIT $4`,
-      [req.userId, cursor?.name ?? null, cursor?.id ?? null, query.limit + 1],
+      [req.userId, cursor?.name ?? null, cursor?.id ?? null, query.limit + 1, search],
     );
     const paged = pageAfter(restaurants.rows, query.limit, (row) => ({ name: String(row.name), id: String(row.id) }));
-    return res.json({ restaurants: paged.page.map(withRestaurantImageUrls), nextCursor: paged.nextCursor });
+    return res.json({
+      restaurants: paged.page.map((row) => ({ ...withRestaurantImageUrls(row), isOpenNow: isRestaurantWithinBusinessHours(row.businessHours) })),
+      nextCursor: paged.nextCursor,
+    });
   } catch (error) {
     next(error);
   }
@@ -255,7 +271,7 @@ router.get('/restaurants/:id/menu', auth, async (req, res, next) => {
       addOnGroups: addOnGroupResult.rows.filter((group) => group.menuItemId === item.id).map((group) => ({ ...group, options: addOnResult.rows.filter((option) => option.addOnGroupId === group.id) })),
     }));
     return res.json({
-      restaurant: { ...withRestaurantImageUrls(restaurant), reviewSummary: reviewSummaryResult.rows[0] },
+      restaurant: { ...withRestaurantImageUrls(restaurant), reviewSummary: reviewSummaryResult.rows[0], isOpenNow: isRestaurantWithinBusinessHours(restaurant.businessHours) },
       categories: categoryResult.rows.map((category) => ({ ...category, items: items.filter((item) => item.categoryId === category.id) })),
       reviews: reviewResult.rows,
     });
@@ -343,12 +359,13 @@ router.delete('/favorites/:restaurantId', auth, async (req, res, next) => {
 
 router.get('/orders', auth, async (req, res, next) => {
   try {
-    await expireStalePendingOrders();
+    await expireStalePendingOrdersIfDue();
     const orders = await pool.query(
       `SELECT o.id, o.status, o.payment_method AS "paymentMethod", o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
               o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.delivery_address AS "deliveryAddress", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
               o.payment_status AS "paymentStatus", o.paid_at AS "paidAt", o.stripe_dispute_status AS "disputeStatus",
               o.restaurant_id AS "restaurantId", r.name AS "restaurantName", o.rider_user_id AS "riderUserId", rider.full_name AS "riderName",
+              (SELECT string_agg(oi.quantity || '× ' || oi.item_name, ', ' ORDER BY oi.created_at) FROM order_items oi WHERE oi.order_id=o.id) AS "itemSummary",
               EXISTS(SELECT 1 FROM reviews v WHERE v.order_id=o.id AND v.user_id=o.user_id AND v.target_type='RESTAURANT') AS "restaurantReviewed",
               EXISTS(SELECT 1 FROM reviews v WHERE v.order_id=o.id AND v.user_id=o.user_id AND v.target_type='RIDER') AS "riderReviewed",
               -- Keep the original field for older clients; it represents the restaurant review.
@@ -373,7 +390,7 @@ router.get('/orders', auth, async (req, res, next) => {
 
 router.get('/orders/:id', auth, async (req, res, next) => {
   try {
-    await expireStalePendingOrders();
+    await expireStalePendingOrdersIfDue();
     const orderId = z.uuid().safeParse(req.params.id);
     if (!orderId.success) return res.status(400).json({ error: 'Invalid order id' });
     const order = (
@@ -381,7 +398,7 @@ router.get('/orders/:id', auth, async (req, res, next) => {
         `SELECT o.id, o.status, o.payment_method AS "paymentMethod", o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
                 o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.delivery_address AS "deliveryAddress", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
                 o.payment_status AS "paymentStatus", o.paid_at AS "paidAt", o.stripe_dispute_status AS "disputeStatus",
-                o.restaurant_id AS "restaurantId", r.name AS "restaurantName", r.address AS "restaurantAddress",
+                o.restaurant_id AS "restaurantId", r.name AS "restaurantName", r.address AS "restaurantAddress", r.phone AS "restaurantPhone",
                 o.rider_user_id AS "riderUserId", rider.full_name AS "riderName",
                 EXISTS(SELECT 1 FROM reviews v WHERE v.order_id=o.id AND v.user_id=o.user_id AND v.target_type='RESTAURANT') AS "restaurantReviewed",
                 EXISTS(SELECT 1 FROM reviews v WHERE v.order_id=o.id AND v.user_id=o.user_id AND v.target_type='RIDER') AS "riderReviewed",
@@ -407,8 +424,18 @@ router.get('/orders/:id', auth, async (req, res, next) => {
         [order.id],
       ),
       pool.query(
-        `SELECT e.status, e.note, e.created_at AS "createdAt", u.full_name AS "actorName"
-         FROM order_status_events e LEFT JOIN users u ON u.id=e.actor_user_id
+        // Staff names stay private: the customer sees who acted (themselves, the kitchen, the
+        // rider) rather than a restaurant owner's personal name.
+        `SELECT e.status, e.note, e.created_at AS "createdAt",
+                CASE
+                  WHEN e.actor_user_id IS NULL THEN 'SYSTEM'
+                  WHEN e.actor_user_id = o.user_id THEN 'CUSTOMER'
+                  WHEN actor.role = 'RIDER' THEN 'RIDER'
+                  ELSE 'RESTAURANT'
+                END AS "actorRole"
+         FROM order_status_events e
+         JOIN orders o ON o.id=e.order_id
+         LEFT JOIN users actor ON actor.id=e.actor_user_id
          WHERE e.order_id=$1 ORDER BY e.created_at`,
         [order.id],
       ),
@@ -483,6 +510,52 @@ router.post('/orders/:id/cancel-unpaid', auth, async (req, res, next) => {
     return res.status(204).end();
   } catch (error) {
     if (error instanceof OrderValidationError || error instanceof StripeCheckoutMismatchError) return res.status(400).json({ error: error.message });
+    next(error);
+  }
+});
+
+// A customer can change their mind until the restaurant accepts the order. A card payment
+// is refunded in full and a redeemed coupon or loyalty reward is returned.
+router.post('/orders/:id/cancel', auth, async (req, res, next) => {
+  try {
+    const orderId = z.uuid().parse(req.params.id);
+    const { reason } = customerOrderCancellationSchema.parse(req.body ?? {});
+    const note = reason ? `Cancelled by the customer: ${reason}` : 'Cancelled by the customer before the restaurant accepted it.';
+    const cancelled = await tx(async (client) => {
+      const current = (
+        await client.query<{ id: string; status: string; payment_method: string; payment_status: string; total_cents: number }>(
+          `SELECT id, status, payment_method, payment_status, total_cents FROM orders
+           WHERE id=$1 AND user_id=$2 FOR UPDATE`,
+          [orderId, req.userId],
+        )
+      ).rows[0];
+      if (!current) return undefined;
+      if (current.status !== 'PENDING') {
+        throw new OrderValidationError(current.status === 'CANCELLED'
+          ? 'This order is already cancelled.'
+          : 'The restaurant has already accepted this order, so it can no longer be cancelled here. Contact support if you need help.');
+      }
+      if (current.payment_status === 'UNPAID') throw new OrderValidationError('This order is still waiting for card payment. Leave the Stripe page to cancel it.');
+      const refundsPayment = isRefundableCardPayment(current);
+      const updated = (
+        await client.query(
+          `UPDATE orders SET status='CANCELLED', payment_status=CASE WHEN $2 THEN 'REFUND_PENDING' ELSE payment_status END, updated_at=now()
+           WHERE id=$1
+           RETURNING id, status, payment_status AS "paymentStatus", updated_at AS "updatedAt"`,
+          [current.id, refundsPayment],
+        )
+      ).rows[0];
+      await restoreLoyaltyRewardForOrder(client, current.id);
+      await addOrderStatusEvent(client, current.id, 'CANCELLED', req.userId!, note);
+      const notificationId = await queueOrderNotification(client, current.id, 'ORDER_CANCELLED', req.userId, 'You cancelled it before the restaurant accepted it.');
+      return { order: updated, notificationId, refundsPayment };
+    });
+    if (!cancelled) return res.status(404).json({ error: 'Order not found' });
+    if (cancelled.notificationId) void dispatchNotification(cancelled.notificationId);
+    if (cancelled.refundsPayment) void refundStripeOrder(cancelled.order.id);
+    return res.json({ order: cancelled.order });
+  } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
     next(error);
   }
 });

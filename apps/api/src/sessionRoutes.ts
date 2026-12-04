@@ -454,37 +454,41 @@ router.put('/notification-preferences', auth, async (req, res, next) => {
       : body.phone
         ? toStoredPhone(body.phone)
         : null;
-    const currentPhone = (await pool.query<{ phone: string | null; phone_verified_at: Date | null }>('SELECT phone, phone_verified_at FROM users WHERE id=$1', [req.userId])).rows[0];
-    if (phone !== undefined && phone !== currentPhone?.phone) {
-      await pool.query('UPDATE users SET phone=$1, phone_verified_at=NULL, updated_at=now() WHERE id=$2', [phone, req.userId]);
-    } else if (phone === null) {
-      await pool.query('UPDATE users SET phone=NULL, phone_verified_at=NULL, updated_at=now() WHERE id=$1', [req.userId]);
-    }
-    const stored = (await pool.query<{ phone: string | null; phone_verified_at: Date | null }>('SELECT phone, phone_verified_at FROM users WHERE id=$1', [req.userId])).rows[0];
-    const storedPhone = stored?.phone ?? null;
-    if (body.smsEnabled && !storedPhone) {
-      return res.status(400).json({ error: 'Add a WhatsApp number before enabling WhatsApp alerts.' });
-    }
-    if (body.smsEnabled && !stored?.phone_verified_at) {
-      return res.status(400).json({ error: 'Confirm this WhatsApp number with the code we send before enabling alerts.' });
-    }
-    const preferences = (
-      await pool.query(
-        `INSERT INTO notification_preferences(
-           user_id, email_enabled, sms_enabled, push_enabled, realtime_enabled,
-           order_updates_enabled, promotions_enabled, operational_alerts_enabled, updated_at
-         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now())
-         ON CONFLICT (user_id) DO UPDATE SET
-           email_enabled=$2, sms_enabled=$3, push_enabled=$4, realtime_enabled=$5,
-           order_updates_enabled=$6, promotions_enabled=$7, operational_alerts_enabled=$8, updated_at=now()
-         RETURNING email_enabled AS "emailEnabled", sms_enabled AS "smsEnabled",
-                   push_enabled AS "pushEnabled", realtime_enabled AS "realtimeEnabled",
-                   order_updates_enabled AS "orderUpdatesEnabled", promotions_enabled AS "promotionsEnabled",
-                   operational_alerts_enabled AS "operationalAlertsEnabled"`,
-        [req.userId, body.emailEnabled, body.smsEnabled, body.pushEnabled, body.realtimeEnabled, body.orderUpdatesEnabled, body.promotionsEnabled, body.operationalAlertsEnabled],
-      )
-    ).rows[0];
-    return res.json({ preferences, phone: storedPhone || null, phoneVerified: Boolean(stored?.phone_verified_at), whatsappConfigured: isWhatsAppConfigured() });
+    // Everything is checked before anything is written, so a rejected request never
+    // replaces (and un-verifies) the saved WhatsApp number or half-saves the preferences.
+    const saved = await tx(async (client) => {
+      const current = (await client.query<{ phone: string | null; phone_verified_at: Date | null }>(
+        'SELECT phone, phone_verified_at FROM users WHERE id=$1 FOR UPDATE',
+        [req.userId],
+      )).rows[0];
+      const phoneChanges = phone !== undefined && phone !== (current?.phone ?? null);
+      const storedPhone = phone === undefined ? current?.phone ?? null : phone;
+      const phoneVerifiedAt = phoneChanges ? null : current?.phone_verified_at ?? null;
+      if (body.smsEnabled && !storedPhone) return { error: 'Add a WhatsApp number before enabling WhatsApp alerts.' } as const;
+      if (body.smsEnabled && !phoneVerifiedAt) return { error: 'Confirm this WhatsApp number with the code we send before enabling alerts.' } as const;
+      if (phoneChanges) {
+        await client.query('UPDATE users SET phone=$1, phone_verified_at=NULL, updated_at=now() WHERE id=$2', [storedPhone, req.userId]);
+      }
+      const preferences = (
+        await client.query(
+          `INSERT INTO notification_preferences(
+             user_id, email_enabled, sms_enabled, push_enabled, realtime_enabled,
+             order_updates_enabled, promotions_enabled, operational_alerts_enabled, updated_at
+           ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now())
+           ON CONFLICT (user_id) DO UPDATE SET
+             email_enabled=$2, sms_enabled=$3, push_enabled=$4, realtime_enabled=$5,
+             order_updates_enabled=$6, promotions_enabled=$7, operational_alerts_enabled=$8, updated_at=now()
+           RETURNING email_enabled AS "emailEnabled", sms_enabled AS "smsEnabled",
+                     push_enabled AS "pushEnabled", realtime_enabled AS "realtimeEnabled",
+                     order_updates_enabled AS "orderUpdatesEnabled", promotions_enabled AS "promotionsEnabled",
+                     operational_alerts_enabled AS "operationalAlertsEnabled"`,
+          [req.userId, body.emailEnabled, body.smsEnabled, body.pushEnabled, body.realtimeEnabled, body.orderUpdatesEnabled, body.promotionsEnabled, body.operationalAlertsEnabled],
+        )
+      ).rows[0];
+      return { preferences, phone: storedPhone, phoneVerified: Boolean(phoneVerifiedAt) };
+    });
+    if ('error' in saved) return res.status(400).json({ error: saved.error });
+    return res.json({ ...saved, whatsappConfigured: isWhatsAppConfigured() });
   } catch (error) {
     if (error instanceof EmailNotVerifiedError) return res.status(403).json({ error: error.message });
     if (error instanceof WhatsAppDeliveryError) return res.status(400).json({ error: error.message });

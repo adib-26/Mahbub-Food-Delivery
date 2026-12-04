@@ -25,7 +25,9 @@ export async function recordExternalRefund(db: Sql, refund: ExternalRefund) {
             refunded_cents = GREATEST(refunded_cents, $5),
             payment_status = CASE
               WHEN $6 THEN 'REFUNDED'
-              WHEN payment_status = 'REFUNDED' THEN payment_status
+              -- A full refund we requested is still on its way: keep it pending so the retry
+              -- job finishes it, rather than reading an earlier partial refund as the outcome.
+              WHEN payment_status IN ('REFUNDED', 'REFUND_PENDING') THEN payment_status
               ELSE 'PARTIALLY_REFUNDED'
             END,
             refunded_at = CASE WHEN $6 THEN COALESCE(refunded_at, now()) ELSE refunded_at END,

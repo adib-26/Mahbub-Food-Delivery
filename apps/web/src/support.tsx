@@ -1,5 +1,6 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from './api';
+import { usePolling } from './live';
 
 type TicketStatus = 'OPEN' | 'IN_PROGRESS' | 'RESOLVED' | 'CLOSED';
 type TicketPriority = 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT';
@@ -163,6 +164,8 @@ export function CustomerSupportPanel() {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [orders, setOrders] = useState<OrderChoice[]>([]);
   const [selected, setSelected] = useState<TicketDetail | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selected?.ticket.id ?? null;
   const [subject, setSubject] = useState('');
   const [message, setMessage] = useState('');
   const [orderId, setOrderId] = useState('');
@@ -185,9 +188,17 @@ export function CustomerSupportPanel() {
   }
   useEffect(() => {
     void load().catch((requestError) => setError(problem(requestError)));
-    const timer = window.setInterval(() => void load().catch(() => undefined), 30_000);
-    return () => window.clearInterval(timer);
   }, []);
+  // Refresh the list and the open conversation, so replies from the support team appear
+  // without reopening the case.
+  usePolling(async () => {
+    await load();
+    const openId = selectedIdRef.current;
+    if (openId) {
+      const detail = await api<TicketDetail>(`/support-tickets/${openId}`);
+      if (selectedIdRef.current === openId) setSelected(detail);
+    }
+  }, 30_000);
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
@@ -316,6 +327,8 @@ export function CustomerSupportPanel() {
           </section>
           {selected && (
             <TicketConversation
+              // A new key per case clears a half-typed reply when another case is opened.
+              key={selected.ticket.id}
               detail={selected}
               onRefresh={async () => {
                 await open(selected.ticket.id);
@@ -450,6 +463,7 @@ export function AuthoritySupportPanel() {
           <div>
             {selected ? (
               <TicketConversation
+                key={selected.ticket.id}
                 detail={selected}
                 staff
                 onRefresh={async () => {

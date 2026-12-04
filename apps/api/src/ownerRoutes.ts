@@ -1,6 +1,7 @@
 import {
   EmailNotVerifiedError,
   addOrderStatusEvent,
+  dispatchablePaymentSql,
   queueOrderNotification,
   restaurantOrderActionSchema,
   restoreLoyaltyRewardForOrder,
@@ -12,14 +13,18 @@ import {
   deleteStoredFiles,
   dispatchNotification,
   dispatchNotificationsInBackground,
-  expireStalePendingOrders,
+  expireStalePendingOrdersIfDue,
   formatOwnerAnalyticsCsv,
   geocodeRestaurantAddress,
   getOwnerAnalytics,
+  isPastAcceptanceWindow,
+  isRefundableCardPayment,
   isRider,
   menuCategorySchema,
+  menuItemAvailabilitySchema,
   menuItemSchema,
   ownedRestaurantId,
+  pendingOrderExpiryHours,
   pool,
   promotionNotifyCooldownHours,
   queueRestaurantPromotionNotifications,
@@ -28,6 +33,7 @@ import {
   restaurantIdQuerySchema,
   restaurantProfileColumns,
   restaurantProfileSchema,
+  restaurantStatusUpdateSchema,
   riderRestaurantError,
   router,
   sendGeocodeError,
@@ -82,15 +88,33 @@ router.get('/owner/restaurant', auth, async (req, res, next) => {
     if (!restaurantId) return res.json({ restaurant: null });
     const restaurant = (
       await pool.query(
-        `SELECT id, name, description, phone, address, city,
-                logo_url AS "logoUrl", banner_url AS "bannerUrl", business_hours AS "businessHours",
-                cuisine_categories AS "cuisineCategories", delivery_radius_km::float AS "deliveryRadiusKm",
-                minimum_order_cents AS "minimumOrderCents", status, created_at AS "createdAt", updated_at AS "updatedAt"
+        `SELECT ${restaurantProfileColumns}
          FROM restaurants WHERE id=$1 AND owner_user_id=$2`,
         [restaurantId, req.userId],
       )
     ).rows[0];
     return res.json({ restaurant: restaurant ? withRestaurantImageUrls(restaurant) : null });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Lets a kitchen pause or resume orders in one tap, without re-saving (and re-geocoding)
+// the whole profile.
+router.patch('/owner/restaurant/status', auth, async (req, res, next) => {
+  try {
+    const { status } = restaurantStatusUpdateSchema.parse(req.body);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
+    if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    const restaurant = (
+      await pool.query(
+        `UPDATE restaurants SET status=$3, updated_at=now() WHERE id=$1 AND owner_user_id=$2
+         RETURNING ${restaurantProfileColumns}`,
+        [restaurantId, req.userId, status],
+      )
+    ).rows[0];
+    if (!restaurant) return res.status(404).json({ error: 'Restaurant profile not found' });
+    return res.json({ restaurant: withRestaurantImageUrls(restaurant) });
   } catch (error) {
     next(error);
   }
@@ -416,6 +440,28 @@ router.put('/owner/menu/items/:id', auth, async (req, res, next) => {
   }
 });
 
+// "Sold out" in one tap. Unlike a full edit, this keeps the item's option IDs, so carts
+// that already hold the item stay valid when it comes back.
+router.patch('/owner/menu/items/:id/availability', auth, async (req, res, next) => {
+  try {
+    const menuItemId = z.uuid().parse(req.params.id);
+    const { isAvailable } = menuItemAvailabilitySchema.parse(req.body);
+    const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
+    if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    const item = (
+      await pool.query(
+        `UPDATE menu_items SET is_available=$3, updated_at=now() WHERE id=$1 AND restaurant_id=$2
+         RETURNING id, is_available AS "isAvailable"`,
+        [menuItemId, restaurantId, isAvailable],
+      )
+    ).rows[0];
+    if (!item) return res.status(404).json({ error: 'Menu item not found' });
+    return res.json({ item });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.post('/owner/menu/items/:id/promotion/notify', auth, async (req, res, next) => {
   try {
     const menuItemId = z.uuid().parse(req.params.id);
@@ -478,7 +524,7 @@ router.delete('/owner/menu/items/:id', auth, async (req, res, next) => {
 
 router.get('/owner/analytics', auth, async (req, res, next) => {
   try {
-    await expireStalePendingOrders();
+    await expireStalePendingOrdersIfDue();
     const query = z.object({
       restaurantId: z.uuid().optional(),
       range: analyticsRangeSchema,
@@ -495,7 +541,7 @@ router.get('/owner/analytics', auth, async (req, res, next) => {
 
 router.get('/owner/analytics/export', auth, async (req, res, next) => {
   try {
-    await expireStalePendingOrders();
+    await expireStalePendingOrdersIfDue();
     const query = z.object({
       restaurantId: z.uuid().optional(),
       range: analyticsRangeSchema,
@@ -514,25 +560,35 @@ router.get('/owner/analytics/export', auth, async (req, res, next) => {
 
 router.get('/owner/orders', auth, async (req, res, next) => {
   try {
-    await expireStalePendingOrders();
+    await expireStalePendingOrdersIfDue();
     const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
+    // Active orders come first, oldest first, so the order closest to auto-cancelling is at
+    // the top. Finished orders follow, newest first, capped so a busy kitchen's poll stays small.
     const orders = await pool.query(
       `SELECT o.id, o.status, o.payment_method AS "paymentMethod", o.payment_status AS "paymentStatus", o.stripe_dispute_status AS "disputeStatus", o.total_cents AS "totalCents", COALESCE(o.subtotal_cents, o.total_cents) AS "subtotalCents",
               o.discount_cents AS "discountCents", o.coupon_code AS "couponCode", o.delivery_address AS "deliveryAddress",
-              o.created_at AS "createdAt", o.updated_at AS "updatedAt",
-              customer.full_name AS "customerName", customer.phone AS "customerPhone",
-              COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity, 'lineTotalCents', oi.line_total_cents) ORDER BY oi.created_at)
+              o.created_at AS "createdAt", o.updated_at AS "updatedAt", o.paid_at AS "paidAt",
+              CASE WHEN o.status='PENDING' THEN COALESCE(o.paid_at, o.created_at) + ($2::numeric * interval '1 hour') END AS "acceptBy",
+              customer.full_name AS "customerName",
+              COALESCE(NULLIF(o.delivery_address->>'phone', ''), customer.phone) AS "customerPhone",
+              rider.full_name AS "riderName",
+              (SELECT MAX(e.created_at) FROM order_status_events e WHERE e.order_id=o.id AND e.status='PICKED_UP') AS "pickedUpAt",
+              COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity, 'lineTotalCents', oi.line_total_cents, 'selections', oi.selections) ORDER BY oi.created_at)
                         FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items
        FROM orders o
        JOIN restaurants r ON r.id=o.restaurant_id
        JOIN users customer ON customer.id=o.user_id
+       LEFT JOIN users rider ON rider.id=o.rider_user_id
        WHERE o.restaurant_id=$1
          AND o.payment_status <> 'UNPAID'
          -- Owners only see customers' details for orders placed while they managed the restaurant.
          AND o.created_at >= COALESCE(r.owner_assigned_at, r.created_at)
-       ORDER BY CASE o.status WHEN 'PENDING' THEN 0 WHEN 'CONFIRMED' THEN 1 WHEN 'PREPARING' THEN 2 WHEN 'READY' THEN 3 ELSE 4 END, o.created_at DESC`,
-      [restaurantId],
+       ORDER BY CASE o.status WHEN 'PENDING' THEN 0 WHEN 'CONFIRMED' THEN 1 WHEN 'PREPARING' THEN 2 WHEN 'READY' THEN 3 WHEN 'PICKED_UP' THEN 4 ELSE 5 END,
+                CASE WHEN o.status IN ('PENDING','CONFIRMED','PREPARING','READY','PICKED_UP') THEN COALESCE(o.paid_at, o.created_at) END ASC,
+                o.created_at DESC
+       LIMIT 200`,
+      [restaurantId, pendingOrderExpiryHours],
     );
     return res.json({ orders: orders.rows });
   } catch (error) {
@@ -540,22 +596,29 @@ router.get('/owner/orders', auth, async (req, res, next) => {
   }
 });
 
+const ownerOrderTransitions = {
+  ACCEPT: { from: ['PENDING'], to: 'CONFIRMED' },
+  REJECT: { from: ['PENDING'], to: 'CANCELLED' },
+  PREPARE: { from: ['CONFIRMED'], to: 'PREPARING' },
+  READY: { from: ['PREPARING'], to: 'READY' },
+  // An accepted order can still be cancelled (sold out, kitchen problem) until a rider takes it.
+  CANCEL: { from: ['CONFIRMED', 'PREPARING', 'READY'], to: 'CANCELLED' },
+} as const;
+
 router.patch('/owner/orders/:id', auth, async (req, res, next) => {
   try {
     const body = restaurantOrderActionSchema.parse(req.body);
     const restaurantId = await ownedRestaurantId(req.userId!, restaurantIdQuerySchema.parse(req.query).restaurantId);
     if (!restaurantId) return res.status(404).json({ error: 'Restaurant profile not found' });
-    const transition = {
-      ACCEPT: { from: 'PENDING', to: 'CONFIRMED' },
-      REJECT: { from: 'PENDING', to: 'CANCELLED' },
-      PREPARE: { from: 'CONFIRMED', to: 'PREPARING' },
-      READY: { from: 'PREPARING', to: 'READY' },
-    }[body.action];
+    const transition = ownerOrderTransitions[body.action];
     const orderId = z.uuid().parse(req.params.id);
     const order = await tx(async (client) => {
       const current = (
-        await client.query<{ id: string; user_id: string; status: string; payment_method: string; payment_status: string }>(
-          `SELECT o.id, o.user_id, o.status, o.payment_method, o.payment_status
+        await client.query<{
+          id: string; user_id: string; status: string; payment_method: string; payment_status: string;
+          total_cents: number; rider_user_id: string | null; created_at: Date; paid_at: Date | null;
+        }>(
+          `SELECT o.id, o.user_id, o.status, o.payment_method, o.payment_status, o.total_cents, o.rider_user_id, o.created_at, o.paid_at
            FROM orders o JOIN restaurants r ON r.id=o.restaurant_id
            WHERE o.id=$1 AND o.restaurant_id=$2 AND o.created_at >= COALESCE(r.owner_assigned_at, r.created_at)
            FOR UPDATE OF o`,
@@ -564,9 +627,26 @@ router.patch('/owner/orders/:id', auth, async (req, res, next) => {
       ).rows[0];
       if (!current) return undefined;
       if (current.payment_status === 'UNPAID') throw new OrderValidationError('This order is still waiting for Stripe payment');
-      if (current.status !== transition.from) throw new OrderValidationError(`This order cannot be marked ${transition.to.toLowerCase()} right now`);
-      // Rejecting a card order refunds the customer, and any redeemed loyalty reward is returned.
-      const refundsPayment = transition.to === 'CANCELLED' && current.payment_method === 'STRIPE' && current.payment_status === 'PAID';
+      if (!(transition.from as readonly string[]).includes(current.status) || (body.action === 'CANCEL' && current.rider_user_id)) {
+        throw new OrderValidationError(
+          current.status === 'CANCELLED'
+            ? 'This order was already cancelled.'
+            : body.action === 'CANCEL'
+              ? 'A rider already has this order, so it can no longer be cancelled from the kitchen.'
+              : `This order cannot be marked ${transition.to.toLowerCase()} right now`,
+        );
+      }
+      if (transition.to !== 'CANCELLED') {
+        // Never cook (or hand to a rider) an order whose card payment was refunded.
+        if (current.payment_method === 'STRIPE' && current.payment_status !== 'PAID' && current.payment_status !== 'PARTIALLY_REFUNDED') {
+          throw new OrderValidationError('The card payment for this order was refunded, so it cannot go ahead. Reject or cancel it instead.');
+        }
+        if (body.action === 'ACCEPT' && isPastAcceptanceWindow(current)) {
+          throw new OrderValidationError(`This order waited more than ${pendingOrderExpiryHours} hour${pendingOrderExpiryHours === 1 ? '' : 's'} and is being cancelled automatically.`);
+        }
+      }
+      // Cancelling a card order refunds the customer, and any redeemed loyalty reward is returned.
+      const refundsPayment = transition.to === 'CANCELLED' && isRefundableCardPayment(current);
       const updated = (
         await client.query(
           `UPDATE orders SET status=$2, payment_status=CASE WHEN $3 THEN 'REFUND_PENDING' ELSE payment_status END, updated_at=now()

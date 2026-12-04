@@ -1,10 +1,25 @@
-import { useEffect, useState } from 'react';
-import { api } from './api';
-import { AddressesPanel, FavoritesPanel, LoyaltyPanel, OrdersPanel, PaymentsPanel, RestaurantMenuPanel, ReviewsPanel } from './account';
+import { useEffect, useRef, useState } from 'react';
+import { api, ApiError } from './api';
+import { AddressesPanel, clearSavedCart, FavoritesPanel, LoyaltyPanel, OrdersPanel, PaymentsPanel, RestaurantMenuPanel, ReviewsPanel } from './account';
 import { NotificationsPanel } from './notifications';
 import { CustomerSupportPanel } from './support';
 import { type CustomerUser, Brand } from './shared';
 import { useResendVerification } from './authScreens';
+import { isUuid, usePolling } from './live';
+
+const customerTabs = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'restaurants', label: 'Order food' },
+  { id: 'orders', label: 'Orders' },
+  { id: 'addresses', label: 'Addresses' },
+  { id: 'favorites', label: 'Favorites' },
+  { id: 'notifications', label: 'Notifications' },
+  { id: 'loyalty', label: 'Loyalty' },
+  { id: 'reviews', label: 'Reviews' },
+  { id: 'payments', label: 'Payments' },
+  { id: 'support', label: 'Support' },
+] as const;
+type CustomerTab = (typeof customerTabs)[number]['id'];
 
 
 export function CustomerDashboard({
@@ -18,10 +33,9 @@ export function CustomerDashboard({
   onUserRefresh: () => void;
   onSignOut: () => void;
 }) {
-  const [tab, setTab] = useState('overview');
+  const [tab, setTab] = useState<CustomerTab>('overview');
   const [unreadNotifications, setUnreadNotifications] = useState(0);
-  const [checkoutNotice, setCheckoutNotice] = useState('');
-  const tabs = ['overview', 'restaurants', 'addresses', 'orders', 'support', 'notifications', 'favorites', 'payments', 'reviews', 'loyalty'];
+  const [checkoutNotice, setCheckoutNotice] = useState<{ tone: 'success' | 'info' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -30,90 +44,131 @@ export function CustomerDashboard({
     const orderId = params.get('order');
     if (!checkout) return;
     window.history.replaceState({}, '', window.location.pathname);
-    let active = true;
+    const cartOwner = user.id || user.email;
+    // No "still mounted" flag here: React's development double-run of effects would drop the
+    // result, because the first run already removed the query string.
     void (async () => {
       if (checkout === 'success') {
-        if (sessionId) {
-          try {
-            await api('/orders/stripe/sync', { method: 'POST', body: JSON.stringify({ sessionId }) });
-          } catch {
-            /* Webhook may already have marked the order paid. */
-          }
+        setTab('orders');
+        if (!sessionId) {
+          // Stripe only sends customers to the success page after they complete checkout.
+          clearSavedCart(cartOwner);
+          setCheckoutNotice({ tone: 'info', message: 'Checking your payment. Your order appears below once Stripe confirms it.' });
+          return;
         }
-        if (active) {
-          setTab('orders');
-          setCheckoutNotice('Payment received. Your order is with the restaurant.');
+        try {
+          const response = await api<{ order?: { paymentStatus?: string; status?: string } }>('/orders/stripe/sync', { method: 'POST', body: JSON.stringify({ sessionId }) });
+          const paymentStatus = response.order?.paymentStatus;
+          // Keep the saved cart only when the order did not go ahead, so the customer can try again.
+          if (response.order?.status !== 'CANCELLED') clearSavedCart(cartOwner);
+          setCheckoutNotice(
+            paymentStatus === 'PAID'
+              ? { tone: 'success', message: 'Payment received. Your order is with the restaurant.' }
+              : paymentStatus === 'REFUND_PENDING' || paymentStatus === 'REFUNDED'
+                ? { tone: 'info', message: 'Your payment arrived after the order was cancelled, so it is being refunded in full.' }
+                : response.order?.status === 'CANCELLED'
+                  ? { tone: 'error', message: 'This checkout expired before payment, so the order was cancelled. You were not charged.' }
+                  : { tone: 'info', message: 'Stripe is still confirming your payment. Your order updates below as soon as it does.' },
+          );
+        } catch {
+          // The webhook may still record the payment; the order list shows the outcome.
+          clearSavedCart(cartOwner);
+          setCheckoutNotice({ tone: 'info', message: 'We could not confirm your payment yet. Your order updates below once Stripe confirms it.' });
         }
         return;
       }
       if (checkout === 'cancelled') {
-        if (orderId) {
-          try {
-            await api(`/orders/${orderId}/cancel-unpaid`, { method: 'POST' });
-          } catch {
-            /* Order may already have expired. */
-          }
-        }
-        if (active) {
+        // The order id comes from the URL, so only a well-formed id is sent to the API.
+        if (!isUuid(orderId)) {
           setTab('restaurants');
-          setCheckoutNotice('Stripe checkout was cancelled. No payment was taken.');
+          setCheckoutNotice({ tone: 'info', message: 'Stripe checkout was cancelled. No payment was taken.' });
+          return;
+        }
+        // The tab opens only after the outcome is known, so the saved cart is not reopened
+        // for an order that turns out to be paid.
+        try {
+          await api(`/orders/${encodeURIComponent(orderId)}/cancel-unpaid`, { method: 'POST' });
+          setTab('restaurants');
+          setCheckoutNotice({ tone: 'info', message: 'Stripe checkout was cancelled. No payment was taken, and your cart is still saved.' });
+        } catch (requestError) {
+          if (requestError instanceof ApiError && requestError.status === 409) {
+            clearSavedCart(cartOwner);
+            setTab('orders');
+            setCheckoutNotice({ tone: 'success', message: 'Your payment had already gone through, so the order was kept. It is with the restaurant.' });
+          } else {
+            setTab('restaurants');
+            setCheckoutNotice({ tone: 'info', message: 'Stripe checkout was cancelled. No payment was taken.' });
+          }
         }
       }
     })();
-    return () => {
-      active = false;
-    };
   }, []);
 
-  useEffect(() => {
-    api<{ unreadCount: number }>('/notifications')
+  const refreshUnread = () =>
+    api<{ unreadCount: number }>('/notifications?limit=1')
       .then((response) => setUnreadNotifications(response.unreadCount))
       .catch(() => undefined);
+
+  const firstTabRender = useRef(true);
+  useEffect(() => {
+    void refreshUnread();
+    // Loyalty points and email verification can change while the customer is away from the
+    // overview. The first render already has a fresh account from sign-in.
+    if (firstTabRender.current) firstTabRender.current = false;
+    else if (tab === 'overview') onUserRefresh();
   }, [tab]);
+
+  usePolling(refreshUnread, 60_000);
 
   return (
     <div className="min-h-screen bg-cream text-ink">
-      <header className="flex items-center justify-between border-b border-sage bg-white px-6 py-5">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-sage bg-white px-4 py-4 sm:px-6 sm:py-5">
         <Brand />
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {user.isAuthorityAdmin && <button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold transition hover:bg-sage" onClick={() => onNavigate('/authority/riders')}>Authority workspace</button>}
-          <button type="button" className="relative grid h-10 w-10 place-items-center rounded-full border border-sage text-lg text-brand transition hover:bg-sage" aria-label="Open notifications" onClick={() => setTab('notifications')}>
+          <button type="button" className="relative grid h-10 w-10 place-items-center rounded-full border border-sage text-lg text-brand transition hover:bg-sage" aria-label={unreadNotifications > 0 ? `Open notifications, ${unreadNotifications} unread` : 'Open notifications'} onClick={() => setTab('notifications')}>
             ◔
-            {unreadNotifications > 0 && <span className="absolute -right-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-black text-white">{unreadNotifications > 9 ? '9+' : unreadNotifications}</span>}
+            {unreadNotifications > 0 && <span className="absolute -right-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-black text-white" aria-hidden="true">{unreadNotifications > 9 ? '9+' : unreadNotifications}</span>}
           </button>
           <button type="button" className="rounded-full border border-sage px-4 py-2 text-sm font-semibold transition hover:bg-sage" onClick={onSignOut}>Sign out</button>
         </div>
       </header>
-      {!user.emailVerified && <p className="mx-auto mt-4 max-w-6xl rounded-2xl bg-amber-50 px-6 py-3 text-sm text-amber-900">Verify your email before placing an order, opening a restaurant, submitting rider documents, or turning on WhatsApp. Use the link from your sign-up email.</p>}
-      <main className="mx-auto flex max-w-6xl gap-8 px-6 py-10 max-md:flex-col">
-        <aside className="w-56 shrink-0 max-md:w-full">
-          <p className="mb-5 text-xs font-bold uppercase tracking-widest text-slate-400">My account</p>
-          <div className="flex gap-1 max-md:flex-wrap md:block">
-            {tabs.map((item) => (
+      <main className="mx-auto flex max-w-6xl gap-8 px-4 py-8 sm:px-6 sm:py-10 max-md:flex-col">
+        <nav className="w-56 shrink-0 max-md:w-full" aria-label="My account">
+          <p className="mb-5 text-xs font-bold uppercase tracking-widest text-slate-400 max-md:mb-2">My account</p>
+          <div className="flex gap-1 overflow-x-auto pb-1 [scrollbar-width:none] md:block md:overflow-visible md:pb-0">
+            {customerTabs.map((item) => (
               <button
-                key={item}
+                key={item.id}
                 type="button"
-                onClick={() => setTab(item)}
-                className={`mb-1 block rounded-xl px-4 py-3 text-left capitalize transition max-md:w-auto md:w-full ${
-                  tab === item ? 'bg-brand font-semibold text-white' : 'hover:bg-sage'
+                onClick={() => setTab(item.id)}
+                aria-current={tab === item.id ? 'page' : undefined}
+                className={`mb-1 block shrink-0 whitespace-nowrap rounded-xl px-4 py-3 text-left transition max-md:py-2.5 md:w-full ${
+                  tab === item.id ? 'bg-brand font-semibold text-white' : 'hover:bg-sage'
                 }`}
               >
-                {item}
+                {item.label}
+                {item.id === 'notifications' && unreadNotifications > 0 && <span className="ml-2 rounded-full bg-rose-500 px-1.5 text-[10px] font-black text-white">{unreadNotifications > 9 ? '9+' : unreadNotifications}</span>}
               </button>
             ))}
           </div>
-        </aside>
+        </nav>
         <section className="min-w-0 flex-1">
           <p className="text-sm text-slate-500">Welcome back</p>
-          <h1 className="mb-5 text-4xl font-black">{user.fullName}</h1>
-          {checkoutNotice && <p className="mb-5 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">{checkoutNotice}</p>}
+          <h1 className="mb-5 text-3xl font-black sm:text-4xl">{user.fullName}</h1>
+          {checkoutNotice && (
+            <div className={`mb-5 flex items-start justify-between gap-3 rounded-xl p-3 text-sm font-semibold ${checkoutNotice.tone === 'error' ? 'bg-red-50 text-red-800' : checkoutNotice.tone === 'success' ? 'bg-emerald-50 text-emerald-800' : 'bg-sky-50 text-sky-900'}`} role="status">
+              <p>{checkoutNotice.message}</p>
+              <button type="button" className="shrink-0 rounded px-1 text-lg leading-none opacity-70 hover:opacity-100" aria-label="Dismiss" onClick={() => setCheckoutNotice(null)}>×</button>
+            </div>
+          )}
           {!user.emailVerified && <VerificationBanner email={user.email} />}
-          {tab === 'overview' && <Overview user={user} />}
-          {tab === 'restaurants' && <RestaurantMenuPanel />}
+          {tab === 'overview' && <Overview user={user} onOpen={setTab} />}
+          {tab === 'restaurants' && <RestaurantMenuPanel userKey={user.id || user.email} onOpenAddresses={() => setTab('addresses')} />}
           {tab === 'addresses' && <AddressesPanel />}
-          {tab === 'orders' && <OrdersPanel />}
+          {tab === 'orders' && <OrdersPanel onOrderDelivered={onUserRefresh} />}
           {tab === 'support' && <CustomerSupportPanel />}
-          {tab === 'notifications' && <NotificationsPanel />}
+          {tab === 'notifications' && <NotificationsPanel onUnreadCountChange={setUnreadNotifications} />}
           {tab === 'favorites' && <FavoritesPanel />}
           {tab === 'payments' && <PaymentsPanel />}
           {tab === 'reviews' && <ReviewsPanel />}
@@ -149,16 +204,54 @@ function VerificationBanner({ email }: { email: string }) {
 }
 
 
-function Overview({ user }: { user: CustomerUser }) {
+function Overview({ user, onOpen }: { user: CustomerUser; onOpen: (tab: CustomerTab) => void }) {
+  const [activeOrders, setActiveOrders] = useState<Array<{ id: string; status: string; restaurantName: string | null; riderName?: string | null }> | null>(null);
+
+  useEffect(() => {
+    api<{ orders: Array<{ id: string; status: string; restaurantName: string | null; riderName?: string | null }> }>('/orders')
+      .then((response) => setActiveOrders(response.orders.filter((order) => ['PENDING', 'CONFIRMED', 'PREPARING', 'READY', 'PICKED_UP'].includes(order.status))))
+      .catch(() => setActiveOrders([]));
+  }, []);
+
+  const statusLabel: Record<string, string> = {
+    PENDING: 'Waiting for the restaurant',
+    CONFIRMED: 'Accepted by the restaurant',
+    PREPARING: 'Being prepared',
+    READY: 'Ready, waiting for a rider',
+    PICKED_UP: 'On the way',
+  };
+
   return (
-    <div className="grid gap-5 md:grid-cols-3">
-      <Card label="Loyalty points" value={String(user.loyaltyPoints)} note="Available to redeem" />
-      <Card
-        label="Email status"
-        value={user.emailVerified ? 'Verified' : 'Verification needed'}
-        note={user.email}
-      />
-      <Card label="Member account" value="Active" note="Good food, delivered" />
+    <div className="space-y-5">
+      {activeOrders && activeOrders.length > 0 && (
+        <section className="rounded-2xl bg-ink p-5 text-white sm:p-6" aria-label="Orders in progress">
+          <p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">In progress</p>
+          <div className="mt-3 space-y-3">
+            {activeOrders.slice(0, 3).map((order) => (
+              <div key={order.id} className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="font-black">{order.restaurantName || 'Your order'}</p>
+                  <p className="text-sm text-slate-300">{order.status === 'PICKED_UP' && order.riderName ? `${order.riderName} is on the way` : statusLabel[order.status] || order.status}</p>
+                </div>
+                <button type="button" className="rounded-xl bg-emerald-400 px-4 py-2 text-sm font-bold text-ink hover:bg-emerald-300" onClick={() => onOpen('orders')}>Track order</button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+      <div className="grid gap-5 md:grid-cols-3">
+        <Card label="Loyalty points" value={String(user.loyaltyPoints)} note="1 point per RM 1 · RM2 coupon every 60" />
+        <Card
+          label="Email status"
+          value={user.emailVerified ? 'Verified' : 'Verification needed'}
+          note={user.email}
+        />
+        <div className="rounded-2xl bg-white p-6 shadow-sm">
+          <p className="text-sm text-slate-500">Hungry?</p>
+          <p className="mt-4 text-2xl font-black">Find your next meal</p>
+          <button type="button" className="mt-4 rounded-xl bg-brand px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-800" onClick={() => onOpen('restaurants')}>Browse restaurants</button>
+        </div>
+      </div>
     </div>
   );
 }

@@ -167,6 +167,14 @@ export const selectionGroupSchema = z
   .superRefine((value, context) => {
     if (value.maxSelections < value.minSelections) context.addIssue({ code: 'custom', message: 'Maximum selections must be at least the minimum selections' });
     if (value.isRequired && value.minSelections === 0) context.addIssue({ code: 'custom', message: 'Required groups must require at least one selection' });
+    // Customers only see available options, so a group that needs more than that can never be completed.
+    const availableOptions = value.options.filter((option) => option.isAvailable).length;
+    if (value.minSelections > availableOptions) {
+      context.addIssue({
+        code: 'custom',
+        message: `“${value.name}” needs ${value.minSelections} available option${value.minSelections === 1 ? '' : 's'} but has ${availableOptions}. Mark more options available or lower the minimum.`,
+      });
+    }
   });
 export const menuDiscountSchema = z
   .object({
@@ -192,8 +200,14 @@ export const menuItemSchema = z.object({
   variations: z.array(selectionGroupSchema).max(10).default([]),
   addOnGroups: z.array(selectionGroupSchema).max(10).default([]),
   discount: menuDiscountSchema.nullable().optional(),
+}).superRefine((value, context) => {
+  // A fixed discount at or above the price would quietly give the item away.
+  if (value.discount?.discountType === 'FIXED_AMOUNT' && value.basePriceCents > 0 && value.discount.value >= value.basePriceCents) {
+    context.addIssue({ code: 'custom', path: ['discount', 'value'], message: 'A fixed discount must be less than the item price' });
+  }
 });
 export type MenuItemInput = z.infer<typeof menuItemSchema>;
+export const menuItemAvailabilitySchema = z.object({ isAvailable: z.boolean() });
 export const paymentMethodSchema = z.enum(['CASH', 'STRIPE']);
 export const riderVerificationStatusSchema = z.enum(['DRAFT', 'PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED']);
 export const riderAvailabilitySchema = z.enum(['OFFLINE', 'ONLINE', 'ON_DELIVERY']);
@@ -307,9 +321,32 @@ export const checkoutSchema = z.object({
   paymentMethod: paymentMethodSchema.default('CASH'),
 });
 export const restaurantOrderActionSchema = z.object({
-  action: z.enum(['ACCEPT', 'REJECT', 'PREPARE', 'READY']),
+  action: z.enum(['ACCEPT', 'REJECT', 'PREPARE', 'READY', 'CANCEL']),
   note: z.string().trim().max(300).optional(),
+}).superRefine((value, context) => {
+  // The customer sees this reason, so an accepted order cannot be cancelled without one.
+  if (value.action === 'CANCEL' && (value.note || '').length < 3) {
+    context.addIssue({ code: 'custom', path: ['note'], message: 'Tell the customer why the order is cancelled' });
+  }
 });
+export const customerOrderCancellationSchema = z.object({
+  reason: z.string().trim().max(300).optional(),
+});
+export const riderReleaseSchema = z.object({
+  reason: z.string().trim().min(3, 'Tell operations why you are releasing this delivery').max(300),
+});
+export const restaurantStatusUpdateSchema = z.object({ status: restaurantStatusSchema });
+
+/** Card payments that still hold money and must be refunded when the order is cancelled. */
+export function isRefundableCardPayment(order: { payment_method: string; payment_status: string; total_cents: number | string }) {
+  return order.payment_method === 'STRIPE'
+    && (order.payment_status === 'PAID' || order.payment_status === 'PARTIALLY_REFUNDED')
+    && Number(order.total_cents) > 0;
+}
+
+// Orders a kitchen may cook and a rider may carry: cash, or a card payment that was not
+// fully refunded. Used with the `o` alias for orders.
+export const dispatchablePaymentSql = `(o.payment_method <> 'STRIPE' OR o.payment_status IN ('PAID','PARTIALLY_REFUNDED'))`;
 export type CheckoutLine = z.infer<typeof checkoutSchema>['items'][number];
 export class OrderValidationError extends Error {}
 
@@ -636,9 +673,14 @@ export function mapsDirectionsUrl(origin: string, destination: string, waypoint?
   return url.toString();
 }
 
+// Restaurant locations and phone numbers are public storefront details, so riders get
+// them before pickup to plan the trip and reach the kitchen.
 export const riderOrderSelect = `o.id, o.status, o.payment_method AS "paymentMethod", o.total_cents AS "totalCents",
   o.delivery_address AS "deliveryAddress", o.created_at AS "createdAt", o.updated_at AS "updatedAt",
-  r.name AS "restaurantName", r.address AS "restaurantAddress", customer.full_name AS "customerName", customer.phone AS "customerPhone",
+  r.name AS "restaurantName", r.address AS "restaurantAddress", r.city AS "restaurantCity", r.phone AS "restaurantPhone",
+  r.latitude AS "restaurantLatitude", r.longitude AS "restaurantLongitude",
+  customer.full_name AS "customerName",
+  COALESCE(NULLIF(o.delivery_address->>'phone', ''), customer.phone) AS "customerPhone",
   COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity) ORDER BY oi.created_at)
             FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items`;
 
@@ -649,20 +691,25 @@ export const availableRiderOrderSelect = `o.id, o.status, o.payment_method AS "p
     'city', o.delivery_address->>'city', 'state', o.delivery_address->>'state',
     'postalCode', o.delivery_address->>'postalCode', 'country', o.delivery_address->>'country')) END AS "deliveryAddress",
   o.created_at AS "createdAt", o.updated_at AS "updatedAt",
-  r.name AS "restaurantName", r.address AS "restaurantAddress", NULL::text AS "customerName", NULL::text AS "customerPhone",
+  r.name AS "restaurantName", r.address AS "restaurantAddress", r.city AS "restaurantCity", r.phone AS "restaurantPhone",
+  r.latitude AS "restaurantLatitude", r.longitude AS "restaurantLongitude",
+  NULL::text AS "customerName", NULL::text AS "customerPhone",
   COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity) ORDER BY oi.created_at)
             FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items`;
 
-export async function availableRiderOrders() {
+/** READY orders a rider may claim. Riders never see orders they placed themselves. */
+export async function availableRiderOrders(riderUserId: string) {
   return (
     await pool.query(
       `SELECT ${availableRiderOrderSelect}
        FROM orders o
        JOIN restaurants r ON r.id=o.restaurant_id
        WHERE o.status='READY' AND o.rider_user_id IS NULL
-         AND (o.payment_method <> 'STRIPE' OR o.payment_status = 'PAID')
+         AND ${dispatchablePaymentSql}
+         AND o.user_id <> $1
        ORDER BY o.updated_at ASC
        LIMIT 100`,
+      [riderUserId],
     )
   ).rows;
 }
@@ -727,14 +774,19 @@ export async function expireStalePendingOrders() {
       if (notificationId) notificationIds.push(notificationId);
     }
     // A card payment for an order the restaurant never answered is refunded, not kept.
+    // Card orders count from the moment they were paid, because the restaurant only sees
+    // them from then on. A RM0 order has nothing to refund.
     const expired = await client.query<{ id: string; payment_status: string }>(
       `UPDATE orders
        SET status='CANCELLED',
-           payment_status=CASE WHEN payment_method='STRIPE' AND payment_status='PAID' THEN 'REFUND_PENDING' ELSE payment_status END,
+           payment_status=CASE
+             WHEN payment_method='STRIPE' AND payment_status IN ('PAID','PARTIALLY_REFUNDED') AND total_cents > 0 THEN 'REFUND_PENDING'
+             ELSE payment_status
+           END,
            updated_at=now()
        WHERE status='PENDING'
-         AND (payment_method <> 'STRIPE' OR payment_status = 'PAID')
-         AND created_at <= now() - ($1::numeric * interval '1 hour')
+         AND (payment_method <> 'STRIPE' OR payment_status IN ('PAID','PARTIALLY_REFUNDED','REFUNDED'))
+         AND COALESCE(paid_at, created_at) <= now() - ($1::numeric * interval '1 hour')
        RETURNING id, payment_status`,
       [pendingOrderExpiryHours],
     );
@@ -756,6 +808,36 @@ export async function expireStalePendingOrders() {
   dispatchNotificationsInBackground(result.notificationIds);
   for (const orderId of result.refundOrderIds) void refundStripeOrder(orderId);
   return result.count;
+}
+
+let lastPendingSweepStartedAt = 0;
+let pendingSweepInFlight: Promise<number> | null = null;
+
+/**
+ * Order lists call this so they never show an order long past its expiry, without every
+ * poll from every open kitchen or customer tab running the global sweep. The 15-minute job
+ * in server.ts calls expireStalePendingOrders directly. A failed sweep is logged rather than
+ * failing the read that triggered it.
+ */
+export async function expireStalePendingOrdersIfDue(minIntervalMs = 30_000) {
+  if (pendingSweepInFlight) return pendingSweepInFlight;
+  if (Date.now() - lastPendingSweepStartedAt < minIntervalMs) return 0;
+  lastPendingSweepStartedAt = Date.now();
+  pendingSweepInFlight = expireStalePendingOrders()
+    .catch((error) => {
+      console.error(JSON.stringify({ level: 'error', event: 'pending_order_sweep_failed', error: describeError(error, 'Unknown error') }));
+      return 0;
+    })
+    .finally(() => {
+      pendingSweepInFlight = null;
+    });
+  return pendingSweepInFlight;
+}
+
+/** True when a pending order is past the window in which the restaurant may still accept it. */
+export function isPastAcceptanceWindow(order: { created_at: Date | string; paid_at: Date | string | null }, now = Date.now()) {
+  const startedAt = new Date(order.paid_at || order.created_at).getTime();
+  return Number.isFinite(startedAt) && now - startedAt >= pendingOrderExpiryHours * 60 * 60 * 1000;
 }
 
 export type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'ORDER_CANCELLED' | 'PROMOTION';
@@ -937,6 +1019,11 @@ export async function refundStripeOrder(orderId: string) {
     console.info(JSON.stringify({ level: 'info', event: 'stripe_refund_created', orderId: order.id, refundId: refund.id }));
   } catch (error) {
     console.error(JSON.stringify({ level: 'error', event: 'stripe_refund_failed', orderId, error: describeError(error, 'Unknown error') }));
+    // Move the order to the back of the retry queue, so one refund that keeps failing
+    // cannot hold up the others (the job retries the oldest 50 at a time).
+    await pool
+      .query(`UPDATE orders SET updated_at=now() WHERE id=$1 AND payment_status='REFUND_PENDING'`, [orderId])
+      .catch(() => undefined);
   }
 }
 
@@ -1107,6 +1194,10 @@ export async function queueOrderNotification(client: PoolClient, orderId: string
       ? ` You can now rate ${reviewTargets[0] === 'RESTAURANT' ? 'the restaurant' : 'your rider'}.`
       : '';
   const refundNotice = order.payment_status === 'REFUND_PENDING' ? ' Your card payment is being refunded in full.' : '';
+  // Reasons come from kitchens and customers, so end them with punctuation before adding more text.
+  const reason = cancellationReason?.trim()
+    ? /[.!?]$/.test(cancellationReason.trim()) ? cancellationReason.trim() : `${cancellationReason.trim()}.`
+    : '';
   const copy: Record<NotificationType, { title: string; message: string }> = {
     ORDER_PLACED: { title: 'Order placed', message: `Your order from ${order.restaurant_name} is in the queue. We’ll keep you posted.` },
     ORDER_ACCEPTED: { title: 'Order accepted', message: `${order.restaurant_name} accepted your order and the kitchen is getting started.` },
@@ -1114,8 +1205,8 @@ export async function queueOrderNotification(client: PoolClient, orderId: string
     DELIVERED: { title: 'Order delivered', message: `Your order from ${order.restaurant_name} was delivered. Enjoy your meal!${deliveredReviewPrompt}` },
     ORDER_CANCELLED: {
       title: 'Order cancelled',
-      message: cancellationReason
-        ? `Your order from ${order.restaurant_name} was cancelled. ${cancellationReason}${refundNotice}`
+      message: reason
+        ? `Your order from ${order.restaurant_name} was cancelled. ${reason}${refundNotice}`
         : `Your order from ${order.restaurant_name} was cancelled.${refundNotice} Please try another restaurant.`,
     },
     PROMOTION: { title: 'New promotion for you', message: 'A fresh Mahbub offer is waiting for your next meal.' },

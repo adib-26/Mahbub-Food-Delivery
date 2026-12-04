@@ -29,6 +29,7 @@ import {
   riderPayoutPolicy,
   riderProfile,
   riderProfileUpdateSchema,
+  riderReleaseSchema,
   riderSuspendedError,
   riderVehicleSchema,
   riderVerificationCancellationSchema,
@@ -388,9 +389,13 @@ router.get('/rider/orders/available', auth, async (req, res, next) => {
     const profile = await riderProfile(req.userId!);
     const eligibilityError = riderEligibilityError(profile);
     if (eligibilityError || profile.availabilityStatus !== 'ONLINE') {
-      return res.json({ orders: [], profile, availabilityReason: eligibilityError || 'Switch online to receive ready orders.' });
+      return res.json({
+        orders: [],
+        profile,
+        availabilityReason: eligibilityError || (profile.availabilityStatus === 'ON_DELIVERY' ? 'Finish your current delivery to see new ready orders.' : 'Switch online to receive ready orders.'),
+      });
     }
-    return res.json({ orders: await availableRiderOrders(), profile });
+    return res.json({ orders: await availableRiderOrders(req.userId!), profile });
   } catch (error) {
     next(error);
   }
@@ -501,21 +506,28 @@ router.get('/rider/dashboard', auth, async (req, res, next) => {
     const eligibilityError = riderEligibilityError(profile);
     const [active, available, earnings, trips, documents, recentEarnings, earningPolicy] = await Promise.all([
       activeRiderOrders(req.userId!),
-      !eligibilityError && profile.availabilityStatus === 'ONLINE' ? availableRiderOrders() : Promise.resolve([]),
+      !eligibilityError && profile.availabilityStatus === 'ONLINE' ? availableRiderOrders(req.userId!) : Promise.resolve([]),
+      // "Today" and "this week" follow the Malaysian calendar, whatever time zone the database uses.
+      // Unpaid earnings include records operations approved but has not paid yet.
       pool.query(
-        `SELECT COALESCE(SUM(gross_cents) FILTER (WHERE earned_at >= date_trunc('day', now())), 0)::int AS "todayGrossCents",
-                COALESCE(SUM(gross_cents) FILTER (WHERE earned_at >= date_trunc('week', now())), 0)::int AS "weekGrossCents",
-                COALESCE(SUM(gross_cents) FILTER (WHERE payout_status='PENDING'), 0)::int AS "pendingCents",
-                COUNT(*) FILTER (WHERE earned_at >= date_trunc('day', now()))::int AS "todayTripCount"
-         FROM rider_earnings WHERE rider_user_id=$1`,
+        `WITH bounds AS (
+           SELECT date_trunc('day', now() AT TIME ZONE 'Asia/Kuala_Lumpur') AT TIME ZONE 'Asia/Kuala_Lumpur' AS day_start,
+                  date_trunc('week', now() AT TIME ZONE 'Asia/Kuala_Lumpur') AT TIME ZONE 'Asia/Kuala_Lumpur' AS week_start
+         )
+         SELECT COALESCE(SUM(gross_cents) FILTER (WHERE earned_at >= bounds.day_start), 0)::int AS "todayGrossCents",
+                COALESCE(SUM(gross_cents) FILTER (WHERE earned_at >= bounds.week_start), 0)::int AS "weekGrossCents",
+                COALESCE(SUM(gross_cents) FILTER (WHERE payout_status IN ('PENDING','APPROVED')), 0)::int AS "pendingCents",
+                COUNT(*) FILTER (WHERE earned_at >= bounds.day_start)::int AS "todayTripCount"
+         FROM bounds LEFT JOIN rider_earnings ON rider_user_id=$1
+         GROUP BY bounds.day_start, bounds.week_start`,
         [req.userId],
       ),
       pool.query(
-        `SELECT to_char(date_trunc('day', o.updated_at), 'YYYY-MM-DD') AS date, COUNT(*)::int AS "tripCount",
+        `SELECT to_char(date_trunc('day', e.earned_at AT TIME ZONE 'Asia/Kuala_Lumpur'), 'YYYY-MM-DD') AS date, COUNT(*)::int AS "tripCount",
                 COALESCE(SUM(e.gross_cents), 0)::int AS "grossCents"
-         FROM orders o LEFT JOIN rider_earnings e ON e.order_id=o.id
-         WHERE o.rider_user_id=$1 AND o.status='DELIVERED' AND o.updated_at >= now() - interval '7 days'
-         GROUP BY date_trunc('day', o.updated_at) ORDER BY date_trunc('day', o.updated_at) DESC`,
+         FROM rider_earnings e
+         WHERE e.rider_user_id=$1 AND e.earned_at >= now() - interval '7 days'
+         GROUP BY 1 ORDER BY 1 DESC`,
         [req.userId],
       ),
       pool.query(
@@ -539,7 +551,9 @@ router.get('/rider/dashboard', auth, async (req, res, next) => {
       profile,
       activeOrders: active,
       availableOrders: available,
-      availabilityReason: eligibilityError || (profile.availabilityStatus !== 'ONLINE' ? 'Switch online to receive ready orders.' : null),
+      availabilityReason: eligibilityError || (profile.availabilityStatus === 'ON_DELIVERY'
+        ? 'Finish your current delivery to see new ready orders.'
+        : profile.availabilityStatus !== 'ONLINE' ? 'Switch online to receive ready orders.' : null),
       earnings: earnings.rows[0],
       trips: trips.rows,
       documents: documents.rows,
@@ -567,7 +581,11 @@ router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
       if (!profile || profile.verification_status !== 'APPROVED' || !profile.active_vehicle_id) {
         throw new OrderValidationError('Approved verification and an active vehicle are required before accepting deliveries');
       }
-      if (profile.availability_status !== 'ONLINE') throw new OrderValidationError('Switch online before accepting a delivery');
+      if (profile.availability_status !== 'ONLINE') {
+        throw new OrderValidationError(profile.availability_status === 'ON_DELIVERY'
+          ? 'Complete your current delivery before accepting another pickup'
+          : 'Switch online before accepting a delivery');
+      }
       const storedDocuments = await client.query<{ document_type: string; expires_at: string | null; status: string }>(
         `SELECT document_type, expires_at::text AS expires_at, status FROM rider_verification_documents WHERE rider_user_id=$1`,
         [req.userId],
@@ -581,13 +599,19 @@ router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
       const active = await client.query("SELECT 1 FROM orders WHERE rider_user_id=$1 AND status='PICKED_UP' LIMIT 1 FOR UPDATE", [req.userId]);
       if (active.rowCount) throw new OrderValidationError('Complete your current delivery before accepting another pickup');
       const current = (
-        await client.query<{ id: string; status: string; rider_user_id: string | null }>(
-          'SELECT id, status, rider_user_id FROM orders WHERE id=$1 FOR UPDATE',
+        await client.query<{ id: string; status: string; rider_user_id: string | null; user_id: string; payment_method: string; payment_status: string }>(
+          'SELECT id, status, rider_user_id, user_id, payment_method, payment_status FROM orders WHERE id=$1 FOR UPDATE',
           [req.params.id],
         )
       ).rows[0];
       if (!current) return undefined;
       if (current.status !== 'READY' || current.rider_user_id) throw new OrderValidationError('This order is no longer available for pickup');
+      // The same rules as the dispatch list, re-checked under the row lock: a rider never
+      // carries their own order, and a refunded card order is not dispatched.
+      if (current.user_id === req.userId) throw new OrderValidationError('You cannot deliver an order you placed yourself');
+      if (current.payment_method === 'STRIPE' && current.payment_status !== 'PAID' && current.payment_status !== 'PARTIALLY_REFUNDED') {
+        throw new OrderValidationError('This order is no longer available for pickup');
+      }
       const updated = (
         await client.query(
           `UPDATE orders SET rider_user_id=$2, status='PICKED_UP', updated_at=now() WHERE id=$1
@@ -602,6 +626,45 @@ router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
     if (order.notificationId) void dispatchNotification(order.notificationId);
+    return res.json({ order });
+  } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
+    next(error);
+  }
+});
+
+// Accepting a delivery assigns it at once, so a rider who cannot finish it (breakdown,
+// accepted by mistake) needs a way out. The order goes back to the ready queue for another
+// rider, and the reason is kept on the order timeline for operations.
+router.post('/rider/orders/:id/release', auth, async (req, res, next) => {
+  try {
+    if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
+    const orderId = z.uuid().parse(req.params.id);
+    const { reason } = riderReleaseSchema.parse(req.body);
+    const order = await tx(async (client) => {
+      const current = (
+        await client.query<{ id: string; status: string }>(
+          'SELECT id, status FROM orders WHERE id=$1 AND rider_user_id=$2 FOR UPDATE',
+          [orderId, req.userId],
+        )
+      ).rows[0];
+      if (!current) return undefined;
+      if (current.status !== 'PICKED_UP') throw new OrderValidationError('Only a delivery in progress can be released');
+      const updated = (
+        await client.query(
+          `UPDATE orders SET status='READY', rider_user_id=NULL, updated_at=now() WHERE id=$1
+           RETURNING id, status, updated_at AS "updatedAt"`,
+          [current.id],
+        )
+      ).rows[0];
+      await client.query(
+        "UPDATE rider_profiles SET availability_status=CASE WHEN verification_status='APPROVED' THEN 'ONLINE' ELSE 'OFFLINE' END, updated_at=now() WHERE user_id=$1",
+        [req.userId],
+      );
+      await addOrderStatusEvent(client, current.id, 'READY', req.userId!, `Rider released the delivery: ${reason}`);
+      return updated;
+    });
+    if (!order) return res.status(404).json({ error: 'Assigned delivery not found' });
     return res.json({ order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });

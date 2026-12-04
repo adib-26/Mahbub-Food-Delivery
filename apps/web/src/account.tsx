@@ -1,6 +1,7 @@
 import { Component, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { api } from './api';
-import { disputeStatusNote, paymentStatusNote } from './shared';
+import { api, ApiError } from './api';
+import { disputeStatusNote, formatDeliveryAddress, Modal, paymentStatusNote, type DeliveryAddress } from './shared';
+import { usePolling } from './live';
 import { ReviewForm, reviewTargetLabel, type ReviewTarget } from './reviewForm';
 import {
   addMapPin,
@@ -39,6 +40,8 @@ type Restaurant = {
   city: string; isFavorite: boolean; logoUrl?: string | null; bannerUrl?: string | null;
   status?: 'OPEN' | 'BUSY' | 'CLOSED'; deliveryRadiusKm?: number; minimumOrderCents?: number;
   reviewSummary?: { averageRating: number | null; reviewCount: number };
+  // False when the restaurant is set to open but its published hours say it is closed right now.
+  isOpenNow?: boolean;
 };
 
 type PublicMenuOption = { id: string; name: string; priceCents: number };
@@ -59,6 +62,62 @@ type PublicRestaurantReview = {
 type RestaurantMenu = { restaurant: Restaurant; categories: PublicMenuCategory[]; reviews?: PublicRestaurantReview[] };
 type CartLine = { key: string; item: PublicMenuItem; quantity: number; variationOptionIds: string[]; addOnIds: string[] };
 type OrderPaymentMethod = 'CASH' | 'STRIPE';
+// The server caps each order line at 50 portions.
+const maxLineQuantity = 50;
+
+type SavedCart = { restaurantId: string; restaurantName: string; lines: CartLine[]; couponCode: string; savedAt: number };
+const savedCartMaxAgeMs = 24 * 60 * 60 * 1000;
+
+function cartStorageKey(userKey: string) {
+  return `mahbub.cart.${userKey}`;
+}
+
+function readSavedCart(userKey: string): SavedCart | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(cartStorageKey(userKey)) || 'null') as SavedCart | null;
+    if (!value || !value.restaurantId || !Array.isArray(value.lines) || !value.lines.length) return null;
+    if (Date.now() - Number(value.savedAt) > savedCartMaxAgeMs) return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedCart(userKey: string, cart: SavedCart | null) {
+  try {
+    if (cart) localStorage.setItem(cartStorageKey(userKey), JSON.stringify(cart));
+    else localStorage.removeItem(cartStorageKey(userKey));
+  } catch {
+    /* Storage can be full or unavailable; the cart still works for this visit. */
+  }
+}
+
+/** Forgets the saved cart once its order went through (for example after a Stripe payment). */
+export function clearSavedCart(userKey: string) {
+  writeSavedCart(userKey, null);
+}
+
+/** Rebuilds saved cart lines from the live menu: prices update, and lines whose item or options are gone are dropped. */
+function reconcileCart(lines: CartLine[], menu: RestaurantMenu) {
+  const items = new Map(menu.categories.flatMap((category) => category.items).map((item) => [item.id, item]));
+  const kept: CartLine[] = [];
+  for (const line of lines) {
+    const item = items.get(line.item?.id);
+    if (!item) continue;
+    const variationIds = new Set(item.variations.flatMap((group) => group.options.map((option) => option.id)));
+    const addOnIds = new Set(item.addOnGroups.flatMap((group) => group.options.map((option) => option.id)));
+    if (!line.variationOptionIds.every((id) => variationIds.has(id)) || !line.addOnIds.every((id) => addOnIds.has(id))) continue;
+    kept.push({ ...line, item, quantity: Math.min(maxLineQuantity, Math.max(1, Math.round(line.quantity) || 1)) });
+  }
+  return { lines: kept, dropped: lines.length - kept.length };
+}
+
+function restaurantAvailability(restaurant: Restaurant) {
+  if (restaurant.status === 'CLOSED') return { label: 'Closed', tone: 'bg-slate-100 text-slate-600', canOrder: false };
+  if (restaurant.isOpenNow === false) return { label: 'Closed now · outside opening hours', tone: 'bg-slate-100 text-slate-600', canOrder: false };
+  if (restaurant.status === 'BUSY') return { label: 'Busy · longer wait', tone: 'bg-amber-100 text-amber-800', canOrder: true };
+  return { label: 'Open', tone: 'bg-emerald-100 text-emerald-800', canOrder: true };
+}
 
 type Order = {
   id: string;
@@ -68,6 +127,7 @@ type Order = {
   disputeStatus?: string | null;
   paidAt?: string | null;
   totalCents: number;
+  subtotalCents?: number;
   discountCents?: number;
   couponCode?: string | null;
   createdAt: string;
@@ -76,11 +136,20 @@ type Order = {
   restaurantName: string | null;
   riderName?: string | null;
   riderUserId?: string | null;
+  itemSummary?: string | null;
+  deliveryAddress?: DeliveryAddress | null;
   reviewed: boolean;
   restaurantReviewed?: boolean;
   riderReviewed?: boolean;
   canReviewRestaurant?: boolean;
   canReviewRider?: boolean;
+};
+
+type OrderSelection = { type: 'variation' | 'add_on'; name: string; priceCents: number };
+type OrderDetail = {
+  order: Order & { restaurantAddress?: string | null; restaurantPhone?: string | null };
+  items: Array<{ itemName: string; unitPriceCents: number; quantity: number; selections: OrderSelection[]; lineTotalCents: number }>;
+  events: Array<{ status: string; note: string | null; createdAt: string; actorRole: 'CUSTOMER' | 'RESTAURANT' | 'RIDER' | 'SYSTEM' }>;
 };
 
 type Review = {
@@ -906,6 +975,8 @@ export function AddressesPanel() {
 export function FavoritesPanel() {
   const [restaurants, setRestaurants] = useState<Restaurant[] | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [favoriteCount, setFavoriteCount] = useState<number | null>(null);
+  const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState('');
 
   function loadRestaurants(cursor?: string | null) {
@@ -919,23 +990,36 @@ export function FavoritesPanel() {
 
   useEffect(() => {
     loadRestaurants().catch((requestError) => setError(errorMessage(requestError)));
+    // The restaurant list is paged, so count favorites from the favorites endpoint itself.
+    api<{ favorites: unknown[] }>('/favorites')
+      .then((response) => setFavoriteCount(response.favorites.length))
+      .catch(() => undefined);
   }, []);
 
   async function toggle(restaurant: Restaurant) {
+    if (pendingIds.has(restaurant.id)) return;
+    const makeFavorite = !restaurant.isFavorite;
     setError('');
+    setPendingIds((current) => new Set(current).add(restaurant.id));
     try {
-      await api(`/favorites/${restaurant.id}`, { method: restaurant.isFavorite ? 'DELETE' : 'POST' });
+      await api(`/favorites/${restaurant.id}`, { method: makeFavorite ? 'POST' : 'DELETE' });
       setRestaurants((current) =>
-        (current || []).map((item) =>
-          item.id === restaurant.id ? { ...item, isFavorite: !item.isFavorite } : item,
-        ),
+        (current || []).map((item) => (item.id === restaurant.id ? { ...item, isFavorite: makeFavorite } : item)),
       );
+      setFavoriteCount((count) => (count === null ? count : Math.max(0, count + (makeFavorite ? 1 : -1))));
     } catch (requestError) {
       setError(errorMessage(requestError));
+    } finally {
+      setPendingIds((current) => {
+        const next = new Set(current);
+        next.delete(restaurant.id);
+        return next;
+      });
     }
   }
 
   const favorites = (restaurants || []).filter((item) => item.isFavorite);
+  const savedCount = favoriteCount ?? favorites.length;
 
   return (
     <PanelShell title="Favorites" subtitle="Tap the heart to keep restaurants on your wishlist.">
@@ -945,9 +1029,9 @@ export function FavoritesPanel() {
       ) : (
         <>
           <p className="mb-4 text-sm font-semibold text-slate-500">
-            {favorites.length === 0
+            {savedCount === 0
               ? 'You have no favorites yet.'
-              : `${favorites.length} favorite${favorites.length > 1 ? 's' : ''} saved.`}
+              : `${savedCount} favorite${savedCount > 1 ? 's' : ''} saved.`}
           </p>
           <div className="grid gap-4 md:grid-cols-2">
             {restaurants.map((restaurant) => (
@@ -965,9 +1049,11 @@ export function FavoritesPanel() {
                 </div>
                 <button
                   type="button"
-                  aria-label={restaurant.isFavorite ? 'Remove from favorites' : 'Add to favorites'}
-                  className={`text-2xl transition ${restaurant.isFavorite ? 'text-red-500' : 'text-slate-300 hover:text-red-400'}`}
-                  onClick={() => toggle(restaurant)}
+                  aria-label={restaurant.isFavorite ? `Remove ${restaurant.name} from favorites` : `Add ${restaurant.name} to favorites`}
+                  aria-pressed={restaurant.isFavorite}
+                  disabled={pendingIds.has(restaurant.id)}
+                  className={`text-2xl transition disabled:opacity-50 ${restaurant.isFavorite ? 'text-red-500' : 'text-slate-300 hover:text-red-400'}`}
+                  onClick={() => void toggle(restaurant)}
                 >
                   {restaurant.isFavorite ? '♥' : '♡'}
                 </button>
@@ -1039,9 +1125,11 @@ function RestaurantCustomerReviews({ restaurant, reviews }: { restaurant: Restau
   );
 }
 
-export function RestaurantMenuPanel() {
+export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: string; onOpenAddresses?: () => void }) {
   const [restaurants, setRestaurants] = useState<Restaurant[] | null>(null);
   const [restaurantCursor, setRestaurantCursor] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [searching, setSearching] = useState(false);
   const [orders, setOrders] = useState<Order[] | null>(null);
   const [addresses, setAddresses] = useState<Address[] | null>(null);
   const [loyaltyRewards, setLoyaltyRewards] = useState<LoyaltyReward[]>([]);
@@ -1051,24 +1139,38 @@ export function RestaurantMenuPanel() {
   const [menu, setMenu] = useState<RestaurantMenu | null>(null);
   const [menuLoading, setMenuLoading] = useState(false);
   const [customizing, setCustomizing] = useState<PublicMenuItem | null>(null);
-  const [cart, setCart] = useState<CartLine[]>([]);
-  const [couponCode, setCouponCode] = useState('');
+  // The cart outlives the menu view: customers can browse other restaurants, add an address,
+  // or reload the page without losing it.
+  const savedCart = useRef(readSavedCart(userKey));
+  const [cart, setCart] = useState<CartLine[]>(() => savedCart.current?.lines || []);
+  const [cartRestaurant, setCartRestaurant] = useState<{ id: string; name: string } | null>(() =>
+    savedCart.current ? { id: savedCart.current.restaurantId, name: savedCart.current.restaurantName } : null,
+  );
+  const [couponCode, setCouponCode] = useState(() => savedCart.current?.couponCode || '');
   const [error, setError] = useState('');
+  const [checkoutError, setCheckoutError] = useState('');
   const [notice, setNotice] = useState('');
   const [placing, setPlacing] = useState(false);
   const [reviewingRestaurantOrderId, setReviewingRestaurantOrderId] = useState<string | null>(null);
+  const menuRequest = useRef(0);
+  const listRequest = useRef(0);
+  const cartRef = useRef(cart);
+  cartRef.current = cart;
 
-  function loadRestaurantPage(cursor?: string | null) {
+  function loadRestaurantPage(cursor?: string | null, query = search) {
     const params = new URLSearchParams({ limit: '24' });
     if (cursor) params.set('cursor', cursor);
+    if (query.trim()) params.set('q', query.trim());
+    const request = ++listRequest.current;
     return api<{ restaurants: Restaurant[]; nextCursor: string | null }>(`/restaurants?${params}`).then((response) => {
+      // A slower response for an older search must not replace the newer results.
+      if (request !== listRequest.current) return;
       setRestaurants((current) => cursor ? [...(current || []), ...response.restaurants] : response.restaurants);
       setRestaurantCursor(response.nextCursor);
     });
   }
 
   useEffect(() => {
-    loadRestaurantPage().catch((requestError) => setError(errorMessage(requestError)));
     api<{ orders: Order[] }>('/orders')
       .then((response) => setOrders(response.orders))
       .catch(() => undefined);
@@ -1084,27 +1186,70 @@ export function RestaurantMenuPanel() {
     api<LoyaltyData>('/loyalty')
       .then((response) => setLoyaltyRewards(response.rewards))
       .catch((requestError) => setError(errorMessage(requestError)));
+    // Reopen the restaurant of a saved cart, so the customer lands back where they were.
+    const saved = savedCart.current;
+    if (saved) void showMenu(saved.restaurantId, { reconcile: true });
   }, []);
 
-  async function openRestaurant(restaurant: Restaurant) {
-    if (cart.length && menu?.restaurant.id !== restaurant.id && !window.confirm('Your cart belongs to another restaurant. Clear it and view this menu?')) return;
-    if (menu?.restaurant.id !== restaurant.id) {
-      setCart([]);
-      setCouponCode('');
-    }
-    setError(''); setNotice(''); setMenuLoading(true);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      loadRestaurantPage(null, search)
+        .catch((requestError) => setError(errorMessage(requestError)))
+        .finally(() => setSearching(false));
+    }, search ? 300 : 0);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    writeSavedCart(userKey, cart.length && cartRestaurant
+      ? { restaurantId: cartRestaurant.id, restaurantName: cartRestaurant.name, lines: cart, couponCode, savedAt: Date.now() }
+      : null);
+  }, [cart, cartRestaurant, couponCode, userKey]);
+
+  async function showMenu(restaurantId: string, { reconcile = false } = {}) {
+    const request = ++menuRequest.current;
+    setError(''); setNotice(''); setCheckoutError(''); setMenuLoading(true);
     try {
-      const response = await api<RestaurantMenu>(`/restaurants/${restaurant.id}/menu`);
+      const response = await api<RestaurantMenu>(`/restaurants/${restaurantId}/menu`);
+      if (request !== menuRequest.current) return;
       setMenu(response);
-    } catch (requestError) { setError(errorMessage(requestError)); } finally { setMenuLoading(false); }
+      if (reconcile) {
+        const { lines, dropped } = reconcileCart(cartRef.current, response);
+        setCart(lines);
+        if (!lines.length) setCartRestaurant(null);
+        if (dropped) setNotice(`${dropped} item${dropped === 1 ? ' in your cart is' : 's in your cart are'} no longer available and ${dropped === 1 ? 'was' : 'were'} removed.`);
+      }
+    } catch (requestError) {
+      if (request !== menuRequest.current) return;
+      // A saved cart for a restaurant that is gone (or no longer listed) cannot be ordered.
+      if (reconcile && requestError instanceof ApiError && requestError.status === 404) {
+        setCart([]); setCartRestaurant(null); setCouponCode('');
+        setNotice('The restaurant from your saved cart is no longer available, so the cart was cleared.');
+      } else setError(errorMessage(requestError));
+    } finally {
+      if (request === menuRequest.current) setMenuLoading(false);
+    }
+  }
+
+  async function openRestaurant(restaurant: Restaurant) {
+    if (cart.length && cartRestaurant && cartRestaurant.id !== restaurant.id) {
+      if (!window.confirm(`Your cart has items from ${cartRestaurant.name}. Clear it and view ${restaurant.name}?`)) return;
+      setCart([]); setCartRestaurant(null); setCouponCode('');
+    }
+    await showMenu(restaurant.id, { reconcile: cartRestaurant?.id === restaurant.id });
   }
 
   function addLine(line: Omit<CartLine, 'key'>) {
+    if (!menu) return;
     const key = `${line.item.id}:${[...line.variationOptionIds].sort().join(',')}:${[...line.addOnIds].sort().join(',')}`;
     setCart((current) => {
       const match = current.find((entry) => entry.key === key);
-      return match ? current.map((entry) => entry.key === key ? { ...entry, quantity: entry.quantity + line.quantity } : entry) : [...current, { ...line, key }];
+      return match
+        ? current.map((entry) => entry.key === key ? { ...entry, quantity: Math.min(maxLineQuantity, entry.quantity + line.quantity) } : entry)
+        : [...current, { ...line, key, quantity: Math.min(maxLineQuantity, line.quantity) }];
     });
+    setCartRestaurant({ id: menu.restaurant.id, name: menu.restaurant.name });
     setCustomizing(null);
     setNotice(`${line.item.name} added to your cart.`);
   }
@@ -1112,15 +1257,16 @@ export function RestaurantMenuPanel() {
   async function checkout() {
     if (!menu || cart.length === 0) return;
     if (!selectedAddressId) {
-      setError('Add a delivery address in Account → Addresses before placing this order.');
+      setCheckoutError('Add a delivery address before placing this order.');
       return;
     }
     if (paymentMethod === 'STRIPE' && !stripeEnabled) {
-      setError('Stripe checkout is not available right now.');
+      setCheckoutError('Stripe checkout is not available right now.');
       return;
     }
     const enteredCouponCode = couponCode.trim();
-    setError(''); setNotice(''); setPlacing(true);
+    setError(''); setNotice(''); setCheckoutError(''); setPlacing(true);
+    let redirecting = false;
     try {
       const response = await api<{ order: Order; checkoutUrl?: string }>('/orders', {
         method: 'POST',
@@ -1132,50 +1278,76 @@ export function RestaurantMenuPanel() {
         }),
       });
       if (response.checkoutUrl) {
+        // Keep the button disabled while the browser leaves for Stripe, so a second click
+        // cannot create a second unpaid order. The cart stays saved in case the customer cancels.
+        redirecting = true;
         window.location.assign(response.checkoutUrl);
         return;
       }
       setCart([]);
+      setCartRestaurant(null);
       setCouponCode('');
       if (enteredCouponCode) setLoyaltyRewards((current) => current.filter((reward) => reward.code.toUpperCase() !== enteredCouponCode.toUpperCase()));
-      setNotice(`Order placed at ${menu.restaurant.name} with cash on delivery. Order ${response.order.id.slice(0, 8).toUpperCase()} is pending confirmation.${response.order.discountCents ? ` ${formatMoney(response.order.discountCents)} discount applied.` : ''}`);
-    } catch (requestError) { setError(errorMessage(requestError)); } finally { setPlacing(false); }
+      setNotice(`Order placed at ${menu.restaurant.name} with cash on delivery. Order ${response.order.id.slice(0, 8).toUpperCase()} is waiting for the restaurant to accept it. Follow it in Orders.${response.order.discountCents ? ` ${formatMoney(response.order.discountCents)} discount applied.` : ''}`);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (requestError) { setCheckoutError(errorMessage(requestError)); } finally { if (!redirecting) setPlacing(false); }
   }
 
   const cartTotal = cart.reduce((sum, line) => sum + cartLineUnitPrice(line) * line.quantity, 0);
+  const cartItemCount = cart.reduce((sum, line) => sum + line.quantity, 0);
+  const cartBelongsToMenu = Boolean(menu && cartRestaurant?.id === menu.restaurant.id);
   const restaurantOrdersForReview = menu
     ? (orders || []).filter((order) => order.status === 'DELIVERED' && order.restaurantId === menu.restaurant.id && canReviewOrderTarget(order, 'RESTAURANT'))
     : [];
+  const menuAvailability = menu ? restaurantAvailability(menu.restaurant) : null;
   return (
     <PanelShell
       title={menu ? menu.restaurant.name : 'Browse restaurants'}
       subtitle={menu ? 'Choose items from the menu. Prices are calculated from the restaurant’s live catalogue.' : 'Choose a restaurant, browse its live menu, and add dishes to your cart.'}
     >
       <InlineError message={error} />
-      {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">{notice}</p>}
+      {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800" role="status">{notice}</p>}
       {!menu ? (
-        !restaurants ? <p className="text-slate-500">Loading restaurants…</p> : (
+        <>
+          {cart.length > 0 && cartRestaurant && (
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-ink p-4 text-white">
+              <p className="text-sm"><span className="font-black">Your cart</span> · {cartItemCount} item{cartItemCount === 1 ? '' : 's'} from {cartRestaurant.name} · {formatMoney(cartTotal)}</p>
+              <button type="button" className="rounded-xl bg-emerald-400 px-4 py-2 text-sm font-bold text-ink hover:bg-emerald-300" onClick={() => void showMenu(cartRestaurant.id, { reconcile: true })}>View cart</button>
+            </div>
+          )}
+          <label className="mb-5 block text-sm font-bold text-slate-700">
+            <span className="sr-only">Search restaurants</span>
+            <input className="field !mb-0" type="search" value={search} maxLength={80} placeholder="Search by restaurant, cuisine, or city" onChange={(event) => setSearch(event.target.value)} />
+          </label>
+          {!restaurants ? <p className="text-slate-500">Loading restaurants…</p> : restaurants.length === 0 ? (
+            <EmptyState>{search.trim() ? `No restaurants match “${search.trim()}”.` : 'No restaurants are listed yet.'}</EmptyState>
+          ) : (
           <>
-          <div className="grid gap-4 md:grid-cols-2">
-            {restaurants.map((restaurant) => (
-              <button key={restaurant.id} type="button" className="group overflow-hidden rounded-2xl border border-sage text-left transition hover:border-brand hover:shadow-sm" onClick={() => void openRestaurant(restaurant)}>
+          <div className={`grid gap-4 md:grid-cols-2 ${searching ? 'opacity-60' : ''}`} aria-busy={searching}>
+            {restaurants.map((restaurant) => {
+              const availability = restaurantAvailability(restaurant);
+              return (
+              <button key={restaurant.id} type="button" disabled={menuLoading} className="group overflow-hidden rounded-2xl border border-sage text-left transition hover:border-brand hover:shadow-sm disabled:cursor-wait" onClick={() => void openRestaurant(restaurant)}>
                 <div className="h-24 bg-gradient-to-br from-brand to-emerald-700">{restaurant.bannerUrl && <img src={restaurant.bannerUrl} alt="" className="h-full w-full object-cover" />}</div>
                 <div className="relative p-5">
                   <div className="absolute -top-8 grid h-14 w-14 place-items-center overflow-hidden rounded-2xl border-4 border-white bg-sage font-black text-brand">{restaurant.logoUrl ? <img src={restaurant.logoUrl} alt="" className="h-full w-full object-cover" /> : restaurant.name.slice(0, 1)}</div>
                   <div className="ml-16"><p className="font-black group-hover:text-brand">{restaurant.name}</p><p className="mt-1 text-sm text-slate-500">{restaurantCuisine(restaurant)} · {restaurant.city}</p></div>
-                  <div className="mt-4 flex flex-wrap gap-2 text-xs font-bold"><span className={`rounded-full px-2.5 py-1 ${restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{restaurant.status === 'OPEN' ? 'Open' : restaurant.status === 'BUSY' ? 'Busy' : 'Closed'}</span>{restaurant.minimumOrderCents !== undefined && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-600">Min. {formatMoney(restaurant.minimumOrderCents)}</span>}</div>
+                  <div className="mt-4 flex flex-wrap gap-2 text-xs font-bold"><span className={`rounded-full px-2.5 py-1 ${availability.tone}`}>{availability.label}</span>{restaurant.minimumOrderCents !== undefined && <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-600">Min. {formatMoney(restaurant.minimumOrderCents)}</span>}{restaurant.isFavorite && <span className="rounded-full bg-rose-50 px-2.5 py-1 text-rose-700">♥ Favorite</span>}{cartRestaurant?.id === restaurant.id && cart.length > 0 && <span className="rounded-full bg-ink px-2.5 py-1 text-white">In your cart</span>}</div>
                 </div>
               </button>
-            ))}
+              );
+            })}
           </div>
+          {menuLoading && <p className="mt-4 text-sm font-semibold text-slate-500" role="status">Opening menu…</p>}
           {restaurantCursor && <button type="button" className="mt-4 rounded-xl border border-brand px-4 py-2 text-sm font-bold text-brand" onClick={() => void loadRestaurantPage(restaurantCursor).catch((requestError) => setError(errorMessage(requestError)))}>Show more restaurants</button>}
           </>
-        )
+          )}
+        </>
       ) : (
         <div>
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-            <button type="button" className="text-sm font-bold text-brand hover:underline" onClick={() => { setMenu(null); setCart([]); setCouponCode(''); setNotice(''); setReviewingRestaurantOrderId(null); }}>← All restaurants</button>
-            <span className={`rounded-full px-3 py-1 text-xs font-bold ${menu.restaurant.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : menu.restaurant.status === 'BUSY' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>{menu.restaurant.status === 'OPEN' ? 'Open for orders' : menu.restaurant.status === 'BUSY' ? 'Busy — longer wait' : 'Closed'}</span>
+            <button type="button" className="text-sm font-bold text-brand hover:underline" onClick={() => { menuRequest.current += 1; setMenu(null); setMenuLoading(false); setNotice(''); setCheckoutError(''); setReviewingRestaurantOrderId(null); }}>← All restaurants</button>
+            {menuAvailability && <span className={`rounded-full px-3 py-1 text-xs font-bold ${menuAvailability.tone}`}>{menu.restaurant.status === 'OPEN' && menuAvailability.canOrder ? 'Open for orders' : menuAvailability.label}</span>}
           </div>
           <div className="mb-6 grid gap-4 rounded-2xl border border-sage bg-cream p-4 sm:grid-cols-[minmax(0,1fr)_minmax(260px,340px)]">
             <div><p className="text-sm font-bold uppercase tracking-[.14em] text-brand">{restaurantCuisine(menu.restaurant)}</p>{menu.restaurant.description && <p className="mt-2 text-sm text-slate-600">{menu.restaurant.description}</p>}<p className="mt-2 text-sm font-semibold text-slate-500">Minimum order: {formatMoney(menu.restaurant.minimumOrderCents || 0)}</p></div>
@@ -1214,22 +1386,35 @@ export function RestaurantMenuPanel() {
                   <section key={category.id}>
                     <div className="mb-3"><h3 className="text-xl font-black">{category.name}</h3>{category.description && <p className="text-sm text-slate-500">{category.description}</p>}</div>
                     <div className="grid gap-3 sm:grid-cols-2">
-                      {category.items.map((item) => (
-                        <button key={item.id} type="button" className="flex gap-3 rounded-2xl border border-sage p-3 text-left transition hover:border-brand hover:shadow-sm" onClick={() => setCustomizing(item)}>
+                      {category.items.map((item) => {
+                        const inCart = cart.filter((line) => line.item.id === item.id).reduce((sum, line) => sum + line.quantity, 0);
+                        return (
+                        <button key={item.id} type="button" className="relative flex gap-3 rounded-2xl border border-sage p-3 text-left transition hover:border-brand hover:shadow-sm" onClick={() => setCustomizing(item)} aria-label={`${item.name}, ${formatMoney(item.currentPriceCents)}${inCart ? `, ${inCart} in your cart` : ''}`}>
                           <div className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-xl bg-sage font-black text-brand">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-cover" /> : item.name.slice(0, 1)}</div>
                           <div className="min-w-0 flex-1"><p className="font-bold">{item.name}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{item.description || 'Made fresh to order.'}</p><div className="mt-2 flex items-center gap-2"><span className="font-black text-brand">{formatMoney(item.currentPriceCents)}</span>{item.currentPriceCents < item.basePriceCents && <span className="text-xs text-slate-400 line-through">{formatMoney(item.basePriceCents)}</span>}</div><p className="mt-1 text-xs font-semibold text-slate-400">{item.preparationTimeMinutes} min</p></div>
+                          {inCart > 0 && <span className="absolute right-2 top-2 grid h-6 min-w-6 place-items-center rounded-full bg-ink px-1.5 text-xs font-black text-white" aria-hidden="true">{inCart}</span>}
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   </section>
                 ))}
               </div>
-              <CustomerCart cart={cart} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartTotal} couponCode={couponCode} loyaltyRewards={loyaltyRewards} placing={placing} paymentMethod={paymentMethod} stripeEnabled={stripeEnabled} onAddressChange={setSelectedAddressId} onCouponChange={setCouponCode} onPaymentMethodChange={setPaymentMethod} onUpdate={(key, quantity) => setCart((current) => quantity === 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity } : line))} onCheckout={() => void checkout()} />
+              <CustomerCart cart={cartBelongsToMenu ? cart : []} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartBelongsToMenu ? cartTotal : 0} couponCode={couponCode} loyaltyRewards={loyaltyRewards} placing={placing} paymentMethod={paymentMethod} stripeEnabled={stripeEnabled} checkoutError={checkoutError} onAddressChange={setSelectedAddressId} onCouponChange={setCouponCode} onPaymentMethodChange={setPaymentMethod} onOpenAddresses={onOpenAddresses} onUpdate={(key, quantity) => setCart((current) => quantity <= 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity: Math.min(maxLineQuantity, quantity) } : line))} onCheckout={() => void checkout()} />
+            </div>
+          )}
+          {cartBelongsToMenu && cart.length > 0 && (
+            // On phones the cart sits below the whole menu, so keep a shortcut to it on screen.
+            <div className="sticky bottom-3 z-30 mt-6 lg:hidden">
+              <button type="button" className="flex w-full items-center justify-between rounded-2xl bg-ink px-5 py-4 font-bold text-white shadow-lg" onClick={() => document.getElementById('customer-cart')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+                <span>View cart · {cartItemCount} item{cartItemCount === 1 ? '' : 's'}</span>
+                <span>{formatMoney(cartTotal)}</span>
+              </button>
             </div>
           )}
         </div>
       )}
-      {customizing && <MenuItemCustomizer item={customizing} onClose={() => setCustomizing(null)} onAdd={addLine} />}
+      {customizing && <MenuItemCustomizer item={customizing} onClose={() => setCustomizing(null)} onAdd={addLine} canOrder={Boolean(menuAvailability?.canOrder)} />}
     </PanelShell>
   );
 }
@@ -1245,9 +1430,11 @@ function CustomerCart({
   placing,
   paymentMethod,
   stripeEnabled,
+  checkoutError,
   onAddressChange,
   onCouponChange,
   onPaymentMethodChange,
+  onOpenAddresses,
   onUpdate,
   onCheckout,
 }: {
@@ -1261,20 +1448,23 @@ function CustomerCart({
   placing: boolean;
   paymentMethod: OrderPaymentMethod;
   stripeEnabled: boolean;
+  checkoutError: string;
   onAddressChange: (id: string) => void;
   onCouponChange: (code: string) => void;
   onPaymentMethodChange: (method: OrderPaymentMethod) => void;
+  onOpenAddresses?: () => void;
   onUpdate: (key: string, quantity: number) => void;
   onCheckout: () => void;
 }) {
-  const canOrder = restaurant.status === 'OPEN' || restaurant.status === 'BUSY';
+  const availability = restaurantAvailability(restaurant);
+  const canOrder = availability.canOrder;
   const meetsMinimum = totalCents >= (restaurant.minimumOrderCents || 0);
   const canCheckout = canOrder && meetsMinimum && Boolean(selectedAddressId) && (paymentMethod === 'CASH' || stripeEnabled) && !placing;
   const selectedLoyaltyReward = loyaltyRewards.find((reward) => reward.code.toUpperCase() === couponCode.trim().toUpperCase());
   const estimatedDiscountCents = selectedLoyaltyReward ? Math.min(totalCents, selectedLoyaltyReward.valueCents) : 0;
 
   return (
-    <aside className="h-fit rounded-2xl bg-ink p-5 text-white lg:sticky lg:top-5">
+    <aside id="customer-cart" className="h-fit scroll-mt-4 rounded-2xl bg-ink p-5 text-white lg:sticky lg:top-5" aria-label="Your cart">
       <p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">Your order</p>
       <h3 className="mt-1 text-xl font-black">Cart</h3>
       {cart.length === 0 ? (
@@ -1296,9 +1486,9 @@ function CustomerCart({
                 <p className="font-bold">{formatMoney(cartLineUnitPrice(line) * line.quantity)}</p>
               </div>
               <div className="mt-3 flex items-center gap-3">
-                <button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity - 1)}>−</button>
-                <span className="w-4 text-center text-sm font-bold">{line.quantity}</span>
-                <button type="button" className="grid h-7 w-7 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" onClick={() => onUpdate(line.key, line.quantity + 1)}>+</button>
+                <button type="button" className="grid h-8 w-8 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20" aria-label={line.quantity === 1 ? `Remove ${line.item.name}` : `One fewer ${line.item.name}`} onClick={() => onUpdate(line.key, line.quantity - 1)}>−</button>
+                <span className="w-6 text-center text-sm font-bold" aria-label={`Quantity ${line.quantity}`}>{line.quantity}</span>
+                <button type="button" className="grid h-8 w-8 place-items-center rounded-full bg-white/10 font-bold hover:bg-white/20 disabled:opacity-40" aria-label={`One more ${line.item.name}`} disabled={line.quantity >= maxLineQuantity} onClick={() => onUpdate(line.key, line.quantity + 1)}>+</button>
               </div>
             </div>
           ))}
@@ -1339,7 +1529,10 @@ function CustomerCart({
               </select>
             </label>
           ) : addresses && addresses.length === 0 ? (
-            <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Add a delivery address in Account → Addresses before placing this order.</p>
+            <div className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">
+              <p>Add a delivery address before placing this order. Your cart is saved while you do.</p>
+              {onOpenAddresses && <button type="button" className="mt-2 rounded-lg bg-white px-3 py-2 text-xs font-bold text-ink hover:bg-sage" onClick={onOpenAddresses}>Add a delivery address</button>}
+            </div>
           ) : (
             <p className="text-xs text-slate-300">Loading your saved delivery addresses…</p>
           )}
@@ -1357,30 +1550,92 @@ function CustomerCart({
           ) : (
             <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Stripe checkout is not configured on the server yet.</p>
           )}
-          <button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canCheckout} onClick={onCheckout}>{placing ? (paymentMethod === 'STRIPE' ? 'Redirecting to Stripe…' : 'Placing order…') : !canOrder ? 'Restaurant is closed' : !selectedAddressId ? 'Choose a delivery address' : paymentMethod === 'STRIPE' ? 'Pay securely with Stripe' : 'Place order'}</button>
+          {checkoutError && <p className="rounded-lg bg-red-500/20 p-3 text-sm font-semibold text-red-100" role="alert">{checkoutError}</p>}
+          <button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canCheckout} onClick={onCheckout}>{placing ? (paymentMethod === 'STRIPE' ? 'Redirecting to Stripe…' : 'Placing order…') : !canOrder ? (restaurant.status === 'CLOSED' ? 'Restaurant is closed' : 'Closed at this hour') : !selectedAddressId ? 'Choose a delivery address' : paymentMethod === 'STRIPE' ? 'Pay securely with Stripe' : 'Place order'}</button>
         </div>
       )}
     </aside>
   );
 }
 
-function MenuItemCustomizer({ item, onClose, onAdd }: { item: PublicMenuItem; onClose: () => void; onAdd: (line: Omit<CartLine, 'key'>) => void }) {
-  const [variationOptionIds, setVariationOptionIds] = useState<string[]>([]);
-  const [addOnIds, setAddOnIds] = useState<string[]>([]);
+function MenuItemCustomizer({ item, onClose, onAdd, canOrder }: { item: PublicMenuItem; onClose: () => void; onAdd: (line: Omit<CartLine, 'key'>) => void; canOrder: boolean }) {
+  // A required single choice (such as a size) starts on its first option, so the common
+  // case is one tap; the customer can still pick another.
+  const [variationOptionIds, setVariationOptionIds] = useState<string[]>(() => item.variations.filter((group) => group.minSelections === 1 && group.maxSelections === 1 && group.options[0]).map((group) => group.options[0].id));
+  const [addOnIds, setAddOnIds] = useState<string[]>(() => item.addOnGroups.filter((group) => group.minSelections === 1 && group.maxSelections === 1 && group.options[0]).map((group) => group.options[0].id));
   const [quantity, setQuantity] = useState(1);
   const [error, setError] = useState('');
-  const toggle = (id: string, selected: string[], setSelected: (ids: string[]) => void) => setSelected(selected.includes(id) ? selected.filter((value) => value !== id) : [...selected, id]);
+  function choose(group: PublicChoiceGroup, optionId: string, selected: string[], setSelected: (ids: string[]) => void) {
+    setError('');
+    const groupIds = new Set(group.options.map((option) => option.id));
+    if (group.maxSelections === 1) {
+      // Radio behaviour: picking an option replaces the group's previous choice. Tapping the
+      // chosen option again clears an optional group.
+      const others = selected.filter((id) => !groupIds.has(id));
+      setSelected(selected.includes(optionId) && group.minSelections === 0 ? others : [...others, optionId]);
+      return;
+    }
+    if (selected.includes(optionId)) {
+      setSelected(selected.filter((id) => id !== optionId));
+      return;
+    }
+    if (selected.filter((id) => groupIds.has(id)).length >= group.maxSelections) {
+      setError(`You can choose up to ${group.maxSelections} for ${group.name}.`);
+      return;
+    }
+    setSelected([...selected, optionId]);
+  }
   const selectedPrice = [...variationOptionIds, ...addOnIds].map((id) => allItemOptions(item).find((option) => option.id === id)?.priceCents || 0).reduce((sum, value) => sum + value, item.currentPriceCents);
   function add() {
     const invalid = [...item.variations.map((group) => ({ group, ids: variationOptionIds })), ...item.addOnGroups.map((group) => ({ group, ids: addOnIds }))].find(({ group, ids }) => { const count = group.options.filter((option) => ids.includes(option.id)).length; return count < group.minSelections || count > group.maxSelections; });
-    if (invalid) { setError(`Please select between ${invalid.group.minSelections} and ${invalid.group.maxSelections} option(s) for ${invalid.group.name}.`); return; }
+    if (invalid) { setError(invalid.group.minSelections === invalid.group.maxSelections ? `Please choose ${invalid.group.minSelections} for ${invalid.group.name}.` : `Please choose between ${invalid.group.minSelections} and ${invalid.group.maxSelections} for ${invalid.group.name}.`); return; }
     onAdd({ item, variationOptionIds, addOnIds, quantity });
   }
-  return <div className="fixed inset-0 z-50 flex items-end bg-ink/40 sm:items-center sm:justify-center sm:p-5"><div className="max-h-[94vh] w-full max-w-xl overflow-y-auto rounded-t-3xl bg-white p-5 shadow-2xl sm:rounded-3xl sm:p-7"><div className="flex items-start justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Customize your item</p><h2 className="mt-1 text-2xl font-black">{item.name}</h2><p className="mt-1 text-sm text-slate-500">Starting at {formatMoney(item.currentPriceCents)}</p></div><button type="button" className="text-2xl text-slate-500" onClick={onClose}>×</button></div><div className="mt-6 space-y-6">{item.variations.map((group) => <CustomerChoiceGroup key={group.id} group={group} selected={variationOptionIds} onToggle={(id) => toggle(id, variationOptionIds, setVariationOptionIds)} />)}{item.addOnGroups.map((group) => <CustomerChoiceGroup key={group.id} group={group} selected={addOnIds} onToggle={(id) => toggle(id, addOnIds, setAddOnIds)} />)}</div>{error && <p className="mt-5 rounded-xl bg-red-50 p-3 text-sm text-red-700">{error}</p>}<div className="mt-7 flex items-center justify-between border-t border-slate-100 pt-5"><div className="flex items-center gap-3"><button type="button" className="grid h-9 w-9 place-items-center rounded-full bg-slate-100 font-bold" onClick={() => setQuantity(Math.max(1, quantity - 1))}>−</button><span className="font-bold">{quantity}</span><button type="button" className="grid h-9 w-9 place-items-center rounded-full bg-slate-100 font-bold" onClick={() => setQuantity(quantity + 1)}>+</button></div><button type="button" className="rounded-xl bg-brand px-5 py-3 font-bold text-white hover:bg-emerald-800" onClick={add}>Add · {formatMoney(selectedPrice * quantity)}</button></div></div></div>;
+  return (
+    <Modal title={item.name} eyebrow="Customize your item" onClose={onClose}>
+      {item.imageUrl && <img src={item.imageUrl} alt="" className="-mt-2 mb-4 h-44 w-full rounded-2xl object-cover" />}
+      {item.description && <p className="text-sm text-slate-600">{item.description}</p>}
+      <p className="mt-1 text-sm text-slate-500">Starting at {formatMoney(item.currentPriceCents)}</p>
+      <div className="mt-6 space-y-6">
+        {item.variations.map((group) => <CustomerChoiceGroup key={group.id} group={group} selected={variationOptionIds} onChoose={(id) => choose(group, id, variationOptionIds, setVariationOptionIds)} />)}
+        {item.addOnGroups.map((group) => <CustomerChoiceGroup key={group.id} group={group} selected={addOnIds} onChoose={(id) => choose(group, id, addOnIds, setAddOnIds)} />)}
+      </div>
+      {error && <p className="mt-5 rounded-xl bg-red-50 p-3 text-sm text-red-700" role="alert">{error}</p>}
+      {!canOrder && <p className="mt-5 rounded-xl bg-amber-50 p-3 text-sm font-semibold text-amber-900">This restaurant is not taking orders right now. You can still add items and order when it opens.</p>}
+      <div className="mt-7 flex items-center justify-between gap-3 border-t border-slate-100 pt-5">
+        <div className="flex items-center gap-3">
+          <button type="button" className="grid h-10 w-10 place-items-center rounded-full bg-slate-100 font-bold disabled:opacity-40" aria-label="One fewer" disabled={quantity <= 1} onClick={() => setQuantity(Math.max(1, quantity - 1))}>−</button>
+          <span className="w-6 text-center font-bold" aria-live="polite" aria-label={`Quantity ${quantity}`}>{quantity}</span>
+          <button type="button" className="grid h-10 w-10 place-items-center rounded-full bg-slate-100 font-bold disabled:opacity-40" aria-label="One more" disabled={quantity >= maxLineQuantity} onClick={() => setQuantity(Math.min(maxLineQuantity, quantity + 1))}>+</button>
+        </div>
+        <button type="button" className="rounded-xl bg-brand px-5 py-3 font-bold text-white hover:bg-emerald-800" onClick={add}>Add · {formatMoney(selectedPrice * quantity)}</button>
+      </div>
+    </Modal>
+  );
 }
 
-function CustomerChoiceGroup({ group, selected, onToggle }: { group: PublicChoiceGroup; selected: string[]; onToggle: (id: string) => void }) {
-  return <section><div className="flex justify-between gap-3"><h3 className="font-black">{group.name}</h3><span className="text-xs font-bold text-slate-400">{group.minSelections > 0 ? `Required · choose ${group.minSelections}${group.maxSelections !== group.minSelections ? `–${group.maxSelections}` : ''}` : `Choose up to ${group.maxSelections}`}</span></div><div className="mt-2 space-y-2">{group.options.map((option) => <label key={option.id} className="flex cursor-pointer items-center gap-3 rounded-xl border border-slate-200 p-3 hover:border-brand"><input type="checkbox" checked={selected.includes(option.id)} onChange={() => onToggle(option.id)} /><span className="flex-1 text-sm font-semibold">{option.name}</span><span className="text-sm font-bold text-brand">{option.priceCents ? `+${formatMoney(option.priceCents)}` : 'Included'}</span></label>)}</div></section>;
+function CustomerChoiceGroup({ group, selected, onChoose }: { group: PublicChoiceGroup; selected: string[]; onChoose: (id: string) => void }) {
+  const single = group.maxSelections === 1;
+  const requirement = group.minSelections > 0
+    ? `Required · choose ${group.minSelections}${group.maxSelections !== group.minSelections ? `–${group.maxSelections}` : ''}`
+    : `Optional · up to ${group.maxSelections}`;
+  return (
+    <fieldset>
+      <legend className="flex w-full justify-between gap-3"><span className="font-black">{group.name}</span><span className="text-xs font-bold text-slate-400">{requirement}</span></legend>
+      <div className="mt-2 space-y-2">
+        {group.options.map((option) => {
+          const checked = selected.includes(option.id);
+          return (
+            <label key={option.id} className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 hover:border-brand ${checked ? 'border-brand bg-cream' : 'border-slate-200'}`}>
+              <input type={single ? 'radio' : 'checkbox'} name={`group-${group.id}`} checked={checked} onChange={() => onChoose(option.id)} onClick={() => { if (single && checked && group.minSelections === 0) onChoose(option.id); }} />
+              <span className="flex-1 text-sm font-semibold">{option.name}</span>
+              <span className="text-sm font-bold text-brand">{option.priceCents ? `+${formatMoney(option.priceCents)}` : 'Included'}</span>
+            </label>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
 }
 
 /* ----------------------------------- Orders ------------------------------------ */
@@ -1421,36 +1676,200 @@ function markOrderTargetReviewed(order: Order, target: ReviewTarget): Order {
   };
 }
 
-export function OrdersPanel() {
+const activeOrderStatuses = ['PENDING', 'CONFIRMED', 'PREPARING', 'READY', 'PICKED_UP'];
+const orderProgressSteps = [
+  { status: 'PENDING', label: 'Placed' },
+  { status: 'CONFIRMED', label: 'Accepted' },
+  { status: 'PREPARING', label: 'Preparing' },
+  { status: 'READY', label: 'Ready' },
+  { status: 'PICKED_UP', label: 'On the way' },
+  { status: 'DELIVERED', label: 'Delivered' },
+];
+
+function orderStatusHeadline(order: Order) {
+  switch (order.status) {
+    case 'PENDING':
+      return order.paymentStatus === 'UNPAID' ? 'Waiting for your card payment' : 'Waiting for the restaurant to accept';
+    case 'CONFIRMED':
+      return 'The restaurant accepted your order';
+    case 'PREPARING':
+      return 'Your food is being prepared';
+    case 'READY':
+      return 'Ready and waiting for a rider';
+    case 'PICKED_UP':
+      return order.riderName ? `${order.riderName} is on the way` : 'Your rider is on the way';
+    case 'DELIVERED':
+      return 'Delivered';
+    case 'CANCELLED':
+      return 'Cancelled';
+    default:
+      return order.status.replace(/_/g, ' ').toLowerCase();
+  }
+}
+
+function orderPaymentNote(order: Order) {
+  // An abandoned card checkout was never charged, so "awaiting payment" would mislead.
+  if (order.status === 'CANCELLED' && order.paymentStatus === 'UNPAID') return 'not charged';
+  return paymentStatusNote(order.paymentStatus);
+}
+
+const eventActorLabel: Record<OrderDetail['events'][number]['actorRole'], string> = {
+  CUSTOMER: 'You',
+  RESTAURANT: 'Restaurant',
+  RIDER: 'Rider',
+  SYSTEM: 'Mahbub',
+};
+
+function OrderProgress({ status }: { status: string }) {
+  const current = orderProgressSteps.findIndex((step) => step.status === status);
+  if (current < 0) return null;
+  return (
+    <ol className="mt-4 grid grid-cols-6 gap-1" aria-label="Order progress">
+      {orderProgressSteps.map((step, index) => (
+        <li key={step.status} className="min-w-0" aria-current={index === current ? 'step' : undefined}>
+          <span className={`block h-1.5 rounded-full ${index <= current ? 'bg-brand' : 'bg-slate-200'}`} />
+          {/* Six labels do not fit a phone screen; the headline above names the current step there. */}
+          <span className={`mt-1.5 truncate text-[11px] font-bold max-sm:sr-only sm:block ${index === current ? 'text-ink' : index < current ? 'text-slate-500' : 'text-slate-300'}`}>{step.label}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function OrderDetails({ detail }: { detail: OrderDetail }) {
+  const { order, items, events } = detail;
+  return (
+    <div className="mt-4 grid gap-4 border-t border-slate-100 pt-4 md:grid-cols-2">
+      <div>
+        <p className="text-xs font-bold uppercase tracking-wider text-slate-400">Items</p>
+        <ul className="mt-2 space-y-2 text-sm">
+          {items.map((item, index) => (
+            <li key={`${item.itemName}-${index}`} className="flex justify-between gap-3">
+              <span>
+                <span className="font-semibold">{item.quantity} × {item.itemName}</span>
+                {item.selections?.length > 0 && <span className="block text-xs text-slate-500">{item.selections.map((selection) => selection.name).join(', ')}</span>}
+              </span>
+              <span className="shrink-0 font-semibold">{formatMoney(item.lineTotalCents)}</span>
+            </li>
+          ))}
+        </ul>
+        <dl className="mt-3 space-y-1 border-t border-slate-100 pt-3 text-sm">
+          {Boolean(order.discountCents) && <div className="flex justify-between text-slate-500"><dt>Subtotal</dt><dd>{formatMoney(order.subtotalCents ?? order.totalCents)}</dd></div>}
+          {Boolean(order.discountCents) && <div className="flex justify-between text-emerald-700"><dt>Discount{order.couponCode ? ` (${order.couponCode})` : ''}</dt><dd>−{formatMoney(order.discountCents || 0)}</dd></div>}
+          <div className="flex justify-between font-black"><dt>Total</dt><dd>{formatMoney(order.totalCents)}</dd></div>
+        </dl>
+        <p className="mt-3 text-sm text-slate-600"><span className="font-bold text-ink">Deliver to.</span> {formatDeliveryAddress(order.deliveryAddress || null)}</p>
+        {order.restaurantPhone && activeOrderStatuses.includes(order.status) && (
+          <a className="mt-3 inline-block rounded-lg border border-sage px-3 py-2 text-sm font-bold text-brand hover:bg-sage" href={`tel:${order.restaurantPhone.replace(/[^\d+]/g, '')}`}>Call {order.restaurantName || 'the restaurant'}</a>
+        )}
+      </div>
+      <div>
+        <p className="text-xs font-bold uppercase tracking-wider text-slate-400">Timeline</p>
+        <ol className="mt-2 space-y-3 border-l-2 border-sage pl-4">
+          {events.map((event, index) => (
+            <li key={`${event.status}-${event.createdAt}-${index}`} className="text-sm">
+              <p className="font-bold">{orderProgressSteps.find((step) => step.status === event.status)?.label || (event.status === 'CANCELLED' ? 'Cancelled' : event.status)}</p>
+              <p className="text-xs text-slate-500">{new Date(event.createdAt).toLocaleString('en-MY', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })} · {eventActorLabel[event.actorRole] || 'Mahbub'}</p>
+              {event.note && <p className="mt-0.5 text-xs text-slate-600">{event.note}</p>}
+            </li>
+          ))}
+        </ol>
+      </div>
+    </div>
+  );
+}
+
+export function OrdersPanel({ onOrderDelivered }: { onOrderDelivered?: () => void }) {
   const [orders, setOrders] = useState<Order[] | null>(null);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [reviewing, setReviewing] = useState<{ orderId: string; target: ReviewTarget } | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [details, setDetails] = useState<Record<string, OrderDetail>>({});
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const previousStatuses = useRef<Map<string, string>>(new Map());
+
+  async function loadDetail(orderId: string) {
+    const detail = await api<OrderDetail>(`/orders/${orderId}`);
+    setDetails((current) => ({ ...current, [orderId]: detail }));
+  }
+
+  async function load() {
+    const response = await api<{ orders: Order[] }>('/orders');
+    // A delivery earns loyalty points, so let the account header refresh its balance.
+    const delivered = response.orders.some((order) => order.status === 'DELIVERED' && previousStatuses.current.has(order.id) && previousStatuses.current.get(order.id) !== 'DELIVERED');
+    previousStatuses.current = new Map(response.orders.map((order) => [order.id, order.status]));
+    setOrders(response.orders);
+    setLastUpdated(new Date());
+    setError('');
+    if (delivered) onOrderDelivered?.();
+    if (expandedId && response.orders.some((order) => order.id === expandedId)) await loadDetail(expandedId).catch(() => undefined);
+  }
 
   useEffect(() => {
-    api<{ orders: Order[] }>('/orders')
-      .then((response) => setOrders(response.orders))
-      .catch((requestError) => setError(errorMessage(requestError)));
+    load().catch((requestError) => setError(errorMessage(requestError)));
   }, []);
 
+  const hasActiveOrders = Boolean(orders?.some((order) => activeOrderStatuses.includes(order.status)));
+  // Live tracking: refresh while an order is still on its way.
+  usePolling(() => load().catch((requestError) => setError(`${errorMessage(requestError)} Retrying automatically.`)), 15_000, { enabled: hasActiveOrders });
+
+  async function toggleDetails(orderId: string) {
+    if (expandedId === orderId) {
+      setExpandedId(null);
+      return;
+    }
+    setExpandedId(orderId);
+    if (!details[orderId]) await loadDetail(orderId).catch((requestError) => setError(errorMessage(requestError)));
+  }
+
+  async function cancelOrder(order: Order) {
+    const refundNote = order.paymentMethod === 'STRIPE' && order.paymentStatus === 'PAID' ? ' Your card payment will be refunded in full.' : '';
+    if (!window.confirm(`Cancel your order from ${order.restaurantName || 'this restaurant'}?${refundNote}`)) return;
+    setCancellingId(order.id);
+    setError(''); setNotice('');
+    try {
+      if (order.paymentStatus === 'UNPAID') await api(`/orders/${order.id}/cancel-unpaid`, { method: 'POST' });
+      else await api(`/orders/${order.id}/cancel`, { method: 'POST', body: JSON.stringify({}) });
+      setNotice(`Order ${order.id.slice(0, 8).toUpperCase()} was cancelled.${refundNote}`);
+      setDetails((current) => {
+        const next = { ...current };
+        delete next[order.id];
+        return next;
+      });
+    } catch (requestError) {
+      setError(errorMessage(requestError));
+    } finally {
+      setCancellingId(null);
+      await load().catch(() => undefined);
+    }
+  }
+
   return (
-    <PanelShell title="Order history" subtitle="Every order you place appears here, newest first.">
+    <PanelShell title="Your orders" subtitle={hasActiveOrders ? 'Orders on their way update automatically.' : 'Every order you place appears here, newest first.'}>
       <InlineError message={error} />
+      {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800" role="status">{notice}</p>}
       {!orders ? (
-        <p className="text-slate-500">Loading…</p>
+        error ? <button type="button" className="rounded-xl border border-brand px-4 py-2 text-sm font-bold text-brand" onClick={() => void load().catch((requestError) => setError(errorMessage(requestError)))}>Try again</button> : <p className="text-slate-500">Loading…</p>
       ) : orders.length === 0 ? (
         <EmptyState>No orders yet. Browse restaurants to order from a live menu.</EmptyState>
       ) : (
         <div className="grid gap-4">
+          {hasActiveOrders && lastUpdated && <p className="-mt-2 text-xs font-semibold text-slate-400" aria-live="polite">Updated {lastUpdated.toLocaleTimeString('en-MY', { hour: 'numeric', minute: '2-digit', second: '2-digit' })}</p>}
           {orders.map((order) => {
             const reviewTargets = order.status === 'DELIVERED' ? reviewTargetsForOrder(order) : [];
             const activeTarget = reviewing?.orderId === order.id ? reviewing.target : null;
             const hasReview = Boolean(order.restaurantReviewed ?? order.reviewed) || Boolean(order.riderReviewed);
+            const isActive = activeOrderStatuses.includes(order.status);
+            const canCancel = order.status === 'PENDING';
+            const detail = details[order.id];
             return (
-              <div key={order.id} className="rounded-2xl border border-sage p-5">
+              <div key={order.id} className={`rounded-2xl border p-5 ${isActive ? 'border-brand bg-cream/40' : 'border-sage'}`}>
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <p className="font-bold">{order.restaurantName || 'Restaurant'}</p>
-                    <p className="text-sm text-slate-500">{formatDate(order.createdAt)}</p>
+                    <p className="text-sm text-slate-500">{formatDate(order.createdAt)} · Order {order.id.slice(0, 8).toUpperCase()}</p>
                   </div>
                   <div className="flex items-center gap-3">
                     <span
@@ -1458,15 +1877,23 @@ export function OrdersPanel() {
                         statusStyles[order.status] || 'bg-slate-100 text-slate-700'
                       }`}
                     >
-                      {order.status.replace('_', ' ')}
+                      {order.status.replace(/_/g, ' ')}
                     </span>
                     <span className="font-black">{formatMoney(order.totalCents)}</span>
                   </div>
                 </div>
-                <p className="mt-3 text-sm font-semibold text-slate-600">
+                {isActive && <p className="mt-3 font-black text-ink">{orderStatusHeadline(order)}</p>}
+                {isActive && <OrderProgress status={order.status} />}
+                {order.itemSummary && <p className="mt-3 text-sm text-slate-600">{order.itemSummary}</p>}
+                <p className="mt-2 text-sm font-semibold text-slate-600">
                   Payment: {order.paymentMethod === 'STRIPE' ? 'Stripe' : 'Cash on delivery'}
-                  {[paymentStatusNote(order.paymentStatus), disputeStatusNote(order.disputeStatus)].filter(Boolean).map((note) => ` · ${note}`)}
+                  {[orderPaymentNote(order), disputeStatusNote(order.disputeStatus)].filter(Boolean).map((note) => ` · ${note}`)}
                 </p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button type="button" className="rounded-lg border border-sage px-3 py-2 text-sm font-bold text-brand hover:bg-sage" aria-expanded={expandedId === order.id} onClick={() => void toggleDetails(order.id)}>{expandedId === order.id ? 'Hide details' : 'Details & timeline'}</button>
+                  {canCancel && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-50" disabled={cancellingId === order.id} onClick={() => void cancelOrder(order)}>{cancellingId === order.id ? 'Cancelling…' : 'Cancel order'}</button>}
+                </div>
+                {expandedId === order.id && (detail ? <OrderDetails detail={detail} /> : <p className="mt-4 text-sm text-slate-500">Loading details…</p>)}
                 {order.status === 'DELIVERED' && (
                   <div className="mt-4">
                     {activeTarget ? (
@@ -1523,8 +1950,14 @@ export function PaymentsPanel() {
       .catch((requestError) => setError(errorMessage(requestError)));
   }, []);
 
-  const paidOrders = (orders || []).filter((order) => order.paymentMethod === 'STRIPE' && order.paymentStatus === 'PAID');
-  const paidTotalCents = paidOrders.reduce((sum, order) => sum + order.totalCents, 0);
+  const paidOrders = (orders || []).filter((order) => order.paymentMethod === 'STRIPE' && Boolean(order.paidAt) && order.paymentStatus !== 'UNPAID');
+  const paidTotalCents = paidOrders.filter((order) => order.paymentStatus === 'PAID').reduce((sum, order) => sum + order.totalCents, 0);
+  const paymentBadge: Record<string, { label: string; tone: string }> = {
+    PAID: { label: 'Paid', tone: 'bg-emerald-100 text-emerald-800' },
+    REFUND_PENDING: { label: 'Refund in progress', tone: 'bg-amber-100 text-amber-800' },
+    REFUNDED: { label: 'Refunded', tone: 'bg-slate-100 text-slate-700' },
+    PARTIALLY_REFUNDED: { label: 'Partly refunded', tone: 'bg-sky-100 text-sky-800' },
+  };
 
   return (
     <PanelShell title="Payments" subtitle="Cards are entered securely on Stripe Checkout, never on Mahbub.">
@@ -1542,30 +1975,33 @@ export function PaymentsPanel() {
 
       <div className="mt-7 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h3 className="text-xl font-black">Paid Stripe orders</h3>
-          <p className="mt-1 text-sm text-slate-500">Completed online payments for your account.</p>
+          <h3 className="text-xl font-black">Card payments</h3>
+          <p className="mt-1 text-sm text-slate-500">Online payments for your account, including refunds.</p>
         </div>
-        {orders && paidOrders.length > 0 && <p className="text-sm font-bold text-brand">{paidOrders.length} paid · {formatMoney(paidTotalCents)}</p>}
+        {orders && paidTotalCents > 0 && <p className="text-sm font-bold text-brand">{formatMoney(paidTotalCents)} paid</p>}
       </div>
 
       {!orders ? (
         <p className="mt-5 text-slate-500">Loading payments…</p>
       ) : paidOrders.length === 0 ? (
-        <EmptyState>No paid Stripe orders yet. Select “Pay with Stripe” when you check out to pay securely on Stripe.</EmptyState>
+        <EmptyState>No card payments yet. Select “Pay with Stripe” when you check out to pay securely on Stripe.</EmptyState>
       ) : (
         <div className="mt-5 grid gap-3">
-          {paidOrders.map((order) => (
+          {paidOrders.map((order) => {
+            const badge = paymentBadge[order.paymentStatus || ''] || paymentBadge.PAID;
+            return (
             <article key={order.id} className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-sage p-5">
               <div>
                 <p className="font-black">{order.restaurantName || 'Restaurant'}</p>
                 <p className="mt-1 text-sm text-slate-500">Order {order.id.slice(0, 8).toUpperCase()} · Paid {formatDate(order.paidAt || order.createdAt)}</p>
               </div>
               <div className="flex items-center gap-3">
-                <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold uppercase tracking-wider text-emerald-800">Paid</span>
+                <span className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wider ${badge.tone}`}>{badge.label}</span>
                 <span className="font-black text-brand">{formatMoney(order.totalCents)}</span>
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
     </PanelShell>

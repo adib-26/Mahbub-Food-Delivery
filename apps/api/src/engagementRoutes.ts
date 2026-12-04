@@ -286,6 +286,12 @@ router.post('/reviews', auth, async (req, res, next) => {
           : 'This order has no rider to review',
       });
     }
+    // Owners can order from their own kitchen (for example to test it), but their reviews
+    // would skew the public rating.
+    if (body.target === 'RESTAURANT') {
+      const ownsRestaurant = await pool.query('SELECT 1 FROM restaurants WHERE id=$1 AND owner_user_id=$2', [recipientId, req.userId]);
+      if (ownsRestaurant.rowCount) return res.status(403).json({ error: 'You cannot review a restaurant you manage' });
+    }
 
     // The recipient column is selected from a fixed pair rather than accepting a
     // client-provided ID, so customers can only review the restaurant or rider on
