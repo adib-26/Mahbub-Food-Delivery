@@ -160,7 +160,7 @@ function TicketConversation({
   );
 }
 
-export function CustomerSupportPanel() {
+export function CustomerSupportPanel({ initialOrderId }: { initialOrderId?: string } = {}) {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [orders, setOrders] = useState<OrderChoice[]>([]);
   const [selected, setSelected] = useState<TicketDetail | null>(null);
@@ -168,7 +168,8 @@ export function CustomerSupportPanel() {
   selectedIdRef.current = selected?.ticket.id ?? null;
   const [subject, setSubject] = useState('');
   const [message, setMessage] = useState('');
-  const [orderId, setOrderId] = useState('');
+  // "Get help" on an order opens this form with that order already chosen.
+  const [orderId, setOrderId] = useState(initialOrderId || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   async function load() {

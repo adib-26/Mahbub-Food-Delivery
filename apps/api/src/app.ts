@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import { trustedAppOrigins } from './config';
 import { filesRouter } from './files';
 import { handleStripeWebhook, router } from './routes';
 import { pool } from './db';
@@ -17,10 +18,14 @@ export function createApp() {
   const app = express();
   app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : false);
   app.use(helmet());
-  const allowedOrigins = (process.env.APP_URL || 'http://localhost:5173')
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter(Boolean);
+  // API responses carry personal data (orders, addresses, account details), so neither the
+  // browser nor a proxy may keep a copy. Stored images under /files set their own caching.
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+  // APP_URL entries, plus 127.0.0.1 for localhost and the other way round.
+  const allowedOrigins = trustedAppOrigins();
   app.use(
     cors({
       origin(origin, callback) {

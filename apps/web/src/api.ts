@@ -1,4 +1,7 @@
-const API = import.meta.env.VITE_API_URL || 'http://localhost:4000/api';
+// Same origin by default: in development Vite forwards /api to the API (see vite.config.ts), so
+// the refresh cookie is first-party on whatever host the app is opened. Production builds that
+// call an API on another origin set VITE_API_URL.
+const API = import.meta.env.VITE_API_URL || '/api';
 
 type ErrorPayload = { error?: string };
 
@@ -122,6 +125,9 @@ async function authorizedFetch(path: string, options: RequestInit = {}) {
     // First request after a page load: restore the session from the refresh cookie.
     const restored = await refreshSession();
     if (restored === 'expired') sessionMayExist = false;
+    // The API is unreachable or busy (restarting, rate limited). The cookie may still be valid,
+    // so this is a connection problem; answering "signed out" would make the user sign in again.
+    else if (restored === 'unavailable') throw new Error('Session could not be restored right now');
   }
   const tokenUsed = accessToken;
   const response = await send(path, options, tokenUsed);

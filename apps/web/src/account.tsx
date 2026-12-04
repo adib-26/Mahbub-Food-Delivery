@@ -72,12 +72,31 @@ function cartStorageKey(userKey: string) {
   return `mahbub.cart.${userKey}`;
 }
 
+// Saved carts outlive releases, so a line written by another version of the app (or edited by
+// hand) is dropped instead of breaking the menu.
+function isSavedCartLine(line: unknown): line is CartLine {
+  const value = line as Partial<CartLine> | null;
+  return Boolean(
+    value &&
+      typeof value.key === 'string' &&
+      value.item &&
+      typeof value.item.id === 'string' &&
+      typeof value.item.currentPriceCents === 'number' &&
+      Array.isArray(value.item.variations) &&
+      Array.isArray(value.item.addOnGroups) &&
+      Array.isArray(value.variationOptionIds) &&
+      Array.isArray(value.addOnIds) &&
+      Number.isFinite(value.quantity),
+  );
+}
+
 function readSavedCart(userKey: string): SavedCart | null {
   try {
     const value = JSON.parse(localStorage.getItem(cartStorageKey(userKey)) || 'null') as SavedCart | null;
-    if (!value || !value.restaurantId || !Array.isArray(value.lines) || !value.lines.length) return null;
+    if (!value || !value.restaurantId || !Array.isArray(value.lines)) return null;
     if (Date.now() - Number(value.savedAt) > savedCartMaxAgeMs) return null;
-    return value;
+    const lines = value.lines.filter(isSavedCartLine);
+    return lines.length ? { ...value, lines, couponCode: typeof value.couponCode === 'string' ? value.couponCode : '' } : null;
   } catch {
     return null;
   }
@@ -119,6 +138,31 @@ function restaurantAvailability(restaurant: Restaurant) {
   return { label: 'Open', tone: 'bg-emerald-100 text-emerald-800', canOrder: true };
 }
 
+type CancellationAction = 'CANCEL' | 'REQUEST' | 'WITHDRAW_REQUEST';
+type CancellationRefund = 'NOT_CHARGED' | 'FULL_REFUND' | 'NOTHING_TO_REFUND';
+// Cash-on-delivery limits for this customer, worked out by the API (cashOrderPolicy.ts).
+type CashOnDelivery = {
+  available: boolean;
+  reason: string | null;
+  availableAgainAt: string | null;
+  recentCancellations: number;
+  cancellationLimit: number;
+  windowDays: number;
+  activeOrders: number;
+  activeOrderLimit: number;
+};
+type CheckoutOptions = { stripeEnabled: boolean; cashOnDelivery: CashOnDelivery };
+type CashRule = Pick<CashOnDelivery, 'cancellationLimit' | 'windowDays' | 'activeOrderLimit'>;
+// Worked out by the API from the cancellation policy, so the app never offers what the API would refuse.
+type OrderCancellation = { action: CancellationAction | null; refund: CancellationRefund | null; message: string };
+type CancellationRequest = {
+  status: 'PENDING' | 'APPROVED' | 'DECLINED' | 'WITHDRAWN';
+  reason: string | null;
+  requestedAt: string | null;
+  respondedAt: string | null;
+  responseNote: string | null;
+};
+
 type Order = {
   id: string;
   status: string;
@@ -143,13 +187,16 @@ type Order = {
   riderReviewed?: boolean;
   canReviewRestaurant?: boolean;
   canReviewRider?: boolean;
+  cancellation?: OrderCancellation;
+  cancellationRequest?: CancellationRequest | null;
 };
 
 type OrderSelection = { type: 'variation' | 'add_on'; name: string; priceCents: number };
+type OrderEventKind = 'CANCELLATION_REQUESTED' | 'CANCELLATION_WITHDRAWN' | 'CANCELLATION_DECLINED';
 type OrderDetail = {
   order: Order & { restaurantAddress?: string | null; restaurantPhone?: string | null };
   items: Array<{ itemName: string; unitPriceCents: number; quantity: number; selections: OrderSelection[]; lineTotalCents: number }>;
-  events: Array<{ status: string; note: string | null; createdAt: string; actorRole: 'CUSTOMER' | 'RESTAURANT' | 'RIDER' | 'SYSTEM' }>;
+  events: Array<{ status: string; kind?: OrderEventKind | null; note: string | null; createdAt: string; actorRole: 'CUSTOMER' | 'RESTAURANT' | 'RIDER' | 'SYSTEM' }>;
 };
 
 type Review = {
@@ -1136,6 +1183,7 @@ export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: str
   const [selectedAddressId, setSelectedAddressId] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<OrderPaymentMethod>('CASH');
   const [stripeEnabled, setStripeEnabled] = useState(false);
+  const [cashOnDelivery, setCashOnDelivery] = useState<CashOnDelivery | null>(null);
   const [menu, setMenu] = useState<RestaurantMenu | null>(null);
   const [menuLoading, setMenuLoading] = useState(false);
   const [customizing, setCustomizing] = useState<PublicMenuItem | null>(null);
@@ -1156,6 +1204,20 @@ export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: str
   const listRequest = useRef(0);
   const cartRef = useRef(cart);
   cartRef.current = cart;
+  const leftForStripe = useRef(false);
+
+  // The browser's Back button on Stripe can restore this page from the back-forward cache,
+  // exactly as it was: with the checkout button still showing "Redirecting". Reset it.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted || !leftForStripe.current) return;
+      leftForStripe.current = false;
+      setPlacing(false);
+      setNotice('You left Stripe before paying, so you have not been charged. Place the order again, or finish paying from Orders.');
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
 
   function loadRestaurantPage(cursor?: string | null, query = search) {
     const params = new URLSearchParams({ limit: '24' });
@@ -1170,6 +1232,17 @@ export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: str
     });
   }
 
+  function loadCheckoutOptions() {
+    return api<CheckoutOptions>('/checkout/options')
+      .then((response) => {
+        setStripeEnabled(Boolean(response.stripeEnabled));
+        setCashOnDelivery(response.cashOnDelivery);
+        // Start from card when cash on delivery is paused for this customer.
+        if (!response.cashOnDelivery.available && response.stripeEnabled) setPaymentMethod('STRIPE');
+      })
+      .catch(() => setStripeEnabled(false));
+  }
+
   useEffect(() => {
     api<{ orders: Order[] }>('/orders')
       .then((response) => setOrders(response.orders))
@@ -1180,9 +1253,7 @@ export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: str
         setSelectedAddressId(response.addresses.find((address) => address.is_default)?.id || response.addresses[0]?.id || '');
       })
       .catch((requestError) => setError(errorMessage(requestError)));
-    api<{ stripeEnabled: boolean }>('/billing/config')
-      .then((response) => setStripeEnabled(Boolean(response.stripeEnabled)))
-      .catch(() => setStripeEnabled(false));
+    void loadCheckoutOptions();
     api<LoyaltyData>('/loyalty')
       .then((response) => setLoyaltyRewards(response.rewards))
       .catch((requestError) => setError(errorMessage(requestError)));
@@ -1264,6 +1335,10 @@ export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: str
       setCheckoutError('Stripe checkout is not available right now.');
       return;
     }
+    if (paymentMethod === 'CASH' && cashOnDelivery && !cashOnDelivery.available) {
+      setCheckoutError(cashOnDelivery.reason || 'Cash on delivery is not available right now. Pay by card instead.');
+      return;
+    }
     const enteredCouponCode = couponCode.trim();
     setError(''); setNotice(''); setCheckoutError(''); setPlacing(true);
     let redirecting = false;
@@ -1281,6 +1356,7 @@ export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: str
         // Keep the button disabled while the browser leaves for Stripe, so a second click
         // cannot create a second unpaid order. The cart stays saved in case the customer cancels.
         redirecting = true;
+        leftForStripe.current = true;
         window.location.assign(response.checkoutUrl);
         return;
       }
@@ -1290,7 +1366,13 @@ export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: str
       if (enteredCouponCode) setLoyaltyRewards((current) => current.filter((reward) => reward.code.toUpperCase() !== enteredCouponCode.toUpperCase()));
       setNotice(`Order placed at ${menu.restaurant.name} with cash on delivery. Order ${response.order.id.slice(0, 8).toUpperCase()} is waiting for the restaurant to accept it. Follow it in Orders.${response.order.discountCents ? ` ${formatMoney(response.order.discountCents)} discount applied.` : ''}`);
       window.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch (requestError) { setCheckoutError(errorMessage(requestError)); } finally { if (!redirecting) setPlacing(false); }
+      // One more cash order in progress can reach the cash-order limit.
+      void loadCheckoutOptions();
+    } catch (requestError) {
+      setCheckoutError(errorMessage(requestError));
+      // The API may have refused cash on delivery under its limits; show the current standing.
+      void loadCheckoutOptions();
+    } finally { if (!redirecting) setPlacing(false); }
   }
 
   const cartTotal = cart.reduce((sum, line) => sum + cartLineUnitPrice(line) * line.quantity, 0);
@@ -1400,7 +1482,7 @@ export function RestaurantMenuPanel({ userKey, onOpenAddresses }: { userKey: str
                   </section>
                 ))}
               </div>
-              <CustomerCart cart={cartBelongsToMenu ? cart : []} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartBelongsToMenu ? cartTotal : 0} couponCode={couponCode} loyaltyRewards={loyaltyRewards} placing={placing} paymentMethod={paymentMethod} stripeEnabled={stripeEnabled} checkoutError={checkoutError} onAddressChange={setSelectedAddressId} onCouponChange={setCouponCode} onPaymentMethodChange={setPaymentMethod} onOpenAddresses={onOpenAddresses} onUpdate={(key, quantity) => setCart((current) => quantity <= 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity: Math.min(maxLineQuantity, quantity) } : line))} onCheckout={() => void checkout()} />
+              <CustomerCart cart={cartBelongsToMenu ? cart : []} restaurant={menu.restaurant} addresses={addresses} selectedAddressId={selectedAddressId} totalCents={cartBelongsToMenu ? cartTotal : 0} couponCode={couponCode} loyaltyRewards={loyaltyRewards} placing={placing} paymentMethod={paymentMethod} stripeEnabled={stripeEnabled} cashOnDelivery={cashOnDelivery} checkoutError={checkoutError} onAddressChange={setSelectedAddressId} onCouponChange={setCouponCode} onPaymentMethodChange={setPaymentMethod} onOpenAddresses={onOpenAddresses} onUpdate={(key, quantity) => setCart((current) => quantity <= 0 ? current.filter((line) => line.key !== key) : current.map((line) => line.key === key ? { ...line, quantity: Math.min(maxLineQuantity, quantity) } : line))} onCheckout={() => void checkout()} />
             </div>
           )}
           {cartBelongsToMenu && cart.length > 0 && (
@@ -1430,6 +1512,7 @@ function CustomerCart({
   placing,
   paymentMethod,
   stripeEnabled,
+  cashOnDelivery,
   checkoutError,
   onAddressChange,
   onCouponChange,
@@ -1448,6 +1531,7 @@ function CustomerCart({
   placing: boolean;
   paymentMethod: OrderPaymentMethod;
   stripeEnabled: boolean;
+  cashOnDelivery: CashOnDelivery | null;
   checkoutError: string;
   onAddressChange: (id: string) => void;
   onCouponChange: (code: string) => void;
@@ -1459,12 +1543,16 @@ function CustomerCart({
   const availability = restaurantAvailability(restaurant);
   const canOrder = availability.canOrder;
   const meetsMinimum = totalCents >= (restaurant.minimumOrderCents || 0);
-  const canCheckout = canOrder && meetsMinimum && Boolean(selectedAddressId) && (paymentMethod === 'CASH' || stripeEnabled) && !placing;
+  // Unknown until checkout options load; the API enforces the limits either way.
+  const cashAvailable = cashOnDelivery?.available ?? true;
+  const canCheckout = canOrder && meetsMinimum && Boolean(selectedAddressId) && (paymentMethod === 'CASH' ? cashAvailable : stripeEnabled) && !placing;
   const selectedLoyaltyReward = loyaltyRewards.find((reward) => reward.code.toUpperCase() === couponCode.trim().toUpperCase());
   const estimatedDiscountCents = selectedLoyaltyReward ? Math.min(totalCents, selectedLoyaltyReward.valueCents) : 0;
+  const [policyOpen, setPolicyOpen] = useState(false);
 
   return (
     <aside id="customer-cart" className="h-fit scroll-mt-4 rounded-2xl bg-ink p-5 text-white lg:sticky lg:top-5" aria-label="Your cart">
+      {policyOpen && <CancellationPolicyDialog cashRule={cashOnDelivery} onClose={() => setPolicyOpen(false)} />}
       <p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">Your order</p>
       <h3 className="mt-1 text-xl font-black">Cart</h3>
       {cart.length === 0 ? (
@@ -1539,18 +1627,23 @@ function CustomerCart({
           <label className="block text-sm font-bold text-white" htmlFor="checkout-payment-method">
             Payment method
             <select id="checkout-payment-method" className="field mt-2 !mb-0 bg-white text-ink" value={paymentMethod} onChange={(event) => onPaymentMethodChange(event.target.value as OrderPaymentMethod)}>
-              <option value="CASH">Cash on delivery</option>
+              <option value="CASH" disabled={!cashAvailable}>{cashAvailable ? 'Cash on delivery' : 'Cash on delivery (not available)'}</option>
               <option value="STRIPE" disabled={!stripeEnabled}>Pay with Stripe</option>
             </select>
           </label>
+          {!cashAvailable && cashOnDelivery?.reason && <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100" role="status">{cashOnDelivery.reason}</p>}
           {paymentMethod === 'CASH' ? (
-            <p className="rounded-lg bg-white/10 p-3 text-xs text-slate-200">Pay the rider in cash when your order arrives.</p>
+            cashAvailable && <p className="rounded-lg bg-white/10 p-3 text-xs text-slate-200">Pay the rider in cash when your order arrives.</p>
           ) : stripeEnabled ? (
             <p className="rounded-lg bg-white/10 p-3 text-xs text-slate-200">You’ll continue to Stripe’s secure checkout page to pay by card. Card details never touch Mahbub.</p>
           ) : (
             <p className="rounded-lg bg-amber-300/15 p-3 text-xs font-semibold text-amber-100">Stripe checkout is not configured on the server yet.</p>
           )}
           {checkoutError && <p className="rounded-lg bg-red-500/20 p-3 text-sm font-semibold text-red-100" role="alert">{checkoutError}</p>}
+          <p className="text-xs text-slate-300">
+            Free cancellation until the restaurant accepts your order.{' '}
+            <button type="button" className="font-bold text-emerald-200 underline-offset-2 hover:underline" onClick={() => setPolicyOpen(true)}>Cancellation policy</button>
+          </p>
           <button type="button" className="w-full rounded-xl bg-emerald-400 px-4 py-3 font-bold text-ink transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canCheckout} onClick={onCheckout}>{placing ? (paymentMethod === 'STRIPE' ? 'Redirecting to Stripe…' : 'Placing order…') : !canOrder ? (restaurant.status === 'CLOSED' ? 'Restaurant is closed' : 'Closed at this hour') : !selectedAddressId ? 'Choose a delivery address' : paymentMethod === 'STRIPE' ? 'Pay securely with Stripe' : 'Place order'}</button>
         </div>
       )}
@@ -1720,6 +1813,196 @@ const eventActorLabel: Record<OrderDetail['events'][number]['actorRole'], string
   SYSTEM: 'Mahbub',
 };
 
+const orderEventKindLabels: Record<OrderEventKind, string> = {
+  CANCELLATION_REQUESTED: 'Cancellation requested',
+  CANCELLATION_WITHDRAWN: 'Cancellation request withdrawn',
+  CANCELLATION_DECLINED: 'Cancellation request declined',
+};
+
+function orderEventTitle(event: OrderDetail['events'][number]) {
+  if (event.kind) return orderEventKindLabels[event.kind] || 'Order update';
+  return orderProgressSteps.find((step) => step.status === event.status)?.label || (event.status === 'CANCELLED' ? 'Cancelled' : event.status);
+}
+
+/* ------------------------------ Cancellation policy ----------------------------- */
+
+const cancellationPolicyRules = [
+  { stage: 'Waiting for your card payment', rule: 'Cancel at any time. You have not been charged.' },
+  { stage: 'Waiting for the restaurant to accept', rule: 'Cancel at any time, free of charge. A card payment is refunded in full.' },
+  { stage: 'Accepted, being prepared, or ready', rule: 'Ask the restaurant to cancel. If it agrees, a card payment is refunded in full. You can withdraw the request until the restaurant answers.' },
+  { stage: 'With your rider, or delivered', rule: 'It can no longer be cancelled. Contact support from the order if something is wrong.' },
+];
+
+export function CancellationPolicyDialog({ cashRule, onClose }: { cashRule?: CashRule | null; onClose: () => void }) {
+  const cashDays = cashRule ? `${cashRule.windowDays} day${cashRule.windowDays === 1 ? '' : 's'}` : '';
+  return (
+    <Modal title="Cancellation policy" eyebrow="Orders" onClose={onClose}>
+      <div className="text-ink">
+        <ol className="space-y-3">
+          {cancellationPolicyRules.map((item, index) => (
+            <li key={item.stage} className="flex gap-3 rounded-xl border border-slate-200 p-3">
+              <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-sage text-sm font-black text-brand" aria-hidden="true">{index + 1}</span>
+              <span>
+                <span className="block font-bold">{item.stage}</span>
+                <span className="mt-0.5 block text-sm text-slate-600">{item.rule}</span>
+              </span>
+            </li>
+          ))}
+        </ol>
+        <ul className="mt-4 list-disc space-y-1.5 pl-5 text-sm text-slate-600">
+          <li>There is never a cancellation fee.</li>
+          <li>If the restaurant rejects your order, cancels it, or does not accept it in time, the order is cancelled for you and a card payment is refunded in full.</li>
+          <li>Refunds go back to the card you paid with. Banks usually show them within 5 to 10 business days.</li>
+          <li>A coupon or loyalty reward used on a cancelled order is returned to your account.</li>
+          {cashRule && cashRule.cancellationLimit > 0 && (
+            <li>Cash on delivery is paused for up to {cashDays} after you cancel {cashRule.cancellationLimit} cash order{cashRule.cancellationLimit === 1 ? '' : 's'} within {cashDays}, including orders the restaurant cancels at your request. You can still pay by card.</li>
+          )}
+          {cashRule && cashRule.activeOrderLimit > 0 && (
+            <li>You can have up to {cashRule.activeOrderLimit} cash order{cashRule.activeOrderLimit === 1 ? '' : 's'} in progress at once.</li>
+          )}
+        </ul>
+        <div className="mt-6 flex justify-end border-t border-slate-100 pt-5">
+          <button type="button" className="rounded-xl bg-brand px-5 py-3 text-sm font-bold text-white hover:bg-emerald-800" onClick={onClose}>Got it</button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+const customerCancelReasons = [
+  'I ordered by mistake.',
+  'I want to change my order.',
+  'The delivery address is wrong.',
+  'It is taking too long.',
+];
+
+function cancellationRefundCopy(order: Order) {
+  switch (order.cancellation?.refund) {
+    case 'FULL_REFUND':
+      return `Your card payment of ${formatMoney(order.totalCents)} is refunded in full to the card you paid with. Banks usually show it within 5 to 10 business days.`;
+    case 'NOT_CHARGED':
+      return 'You have not been charged, so there is nothing to refund.';
+    default:
+      return 'You will not pay anything.';
+  }
+}
+
+/** Warns before the cancellation that would pause cash on delivery for this customer. */
+function cashCancellationWarning(order: Order, mode: 'CANCEL' | 'REQUEST', cash: CashOnDelivery | null) {
+  if (order.paymentMethod !== 'CASH' || !cash || cash.cancellationLimit <= 0) return '';
+  if (cash.recentCancellations + 1 < cash.cancellationLimit) return '';
+  const days = `${cash.windowDays} day${cash.windowDays === 1 ? '' : 's'}`;
+  const earlier = cash.recentCancellations
+    ? `You cancelled ${cash.recentCancellations} cash order${cash.recentCancellations === 1 ? '' : 's'} in the last ${days}. `
+    : '';
+  const outcome = mode === 'REQUEST'
+    ? 'If the restaurant agrees to cancel this one, cash on delivery will be paused'
+    : 'Cancelling this one will pause cash on delivery';
+  return `${earlier}${outcome} for your account for up to ${days}. You can still pay by card.`;
+}
+
+function CustomerCancelDialog({
+  order,
+  mode,
+  busy,
+  error,
+  cashWarning,
+  onClose,
+  onConfirm,
+}: {
+  order: Order;
+  mode: 'CANCEL' | 'REQUEST';
+  busy: boolean;
+  error: string;
+  cashWarning?: string;
+  onClose: () => void;
+  onConfirm: (reason: string) => void;
+}) {
+  const [choice, setChoice] = useState('');
+  const [otherReason, setOtherReason] = useState('');
+  const reason = choice === 'other' ? otherReason.trim() : choice;
+  // The restaurant decides on a request, so it needs a reason. A straight cancellation does not.
+  const reasonMissing = mode === 'REQUEST' ? reason.length < 3 : choice === 'other' && reason.length < 3;
+  const restaurantName = order.restaurantName || 'The restaurant';
+  return (
+    <Modal title={mode === 'CANCEL' ? 'Cancel this order?' : 'Ask the restaurant to cancel?'} eyebrow={`Order ${order.id.slice(0, 8).toUpperCase()}`} onClose={onClose}>
+      <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); if (!reasonMissing && !busy) onConfirm(reason); }}>
+        {mode === 'CANCEL' ? (
+          <p className="text-sm text-slate-600">
+            {order.cancellation?.refund === 'NOT_CHARGED' ? 'This closes the card checkout for this order.' : `${restaurantName} has not accepted your order yet, so you can cancel it for free.`} {cancellationRefundCopy(order)}
+          </p>
+        ) : (
+          <p className="text-sm text-slate-600">
+            {restaurantName} has already accepted your order, so it decides whether the order can still be cancelled. We will send it your request and notify you of the answer. If it agrees, {order.cancellation?.refund === 'FULL_REFUND' ? 'your card payment is refunded in full.' : 'you will not pay anything.'}
+          </p>
+        )}
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-bold text-slate-700">Reason {mode === 'CANCEL' && <span className="font-normal text-slate-400">(optional)</span>}</legend>
+          {[...customerCancelReasons, 'other'].map((option) => (
+            <label key={option} className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 text-sm ${choice === option ? 'border-brand bg-cream' : 'border-slate-200'}`}>
+              <input type="radio" name="customer-cancel-reason" className="mt-0.5" checked={choice === option} onChange={() => setChoice(option)} />
+              <span>{option === 'other' ? 'Another reason' : option}</span>
+            </label>
+          ))}
+        </fieldset>
+        {choice === 'other' && (
+          <label className="block text-sm font-bold text-slate-700">Tell {mode === 'REQUEST' ? 'the restaurant' : 'us'} why
+            <textarea className="field mt-1 min-h-20 !mb-0" required minLength={3} maxLength={300} value={otherReason} onChange={(event) => setOtherReason(event.target.value)} />
+          </label>
+        )}
+        {cashWarning && <p className="rounded-xl bg-amber-50 p-3 text-sm font-semibold text-amber-900" role="note">{cashWarning}</p>}
+        {error && <p className="rounded-xl bg-red-50 p-3 text-sm font-semibold text-red-700" role="alert">{error}</p>}
+        <div className="flex flex-col-reverse gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:justify-end">
+          <button type="button" className="rounded-xl px-5 py-3 text-sm font-bold text-slate-600 hover:bg-slate-100" onClick={onClose} disabled={busy}>Keep order</button>
+          <button type="submit" className="rounded-xl bg-red-600 px-5 py-3 text-sm font-bold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60" disabled={busy || reasonMissing}>
+            {busy ? (mode === 'CANCEL' ? 'Cancelling…' : 'Sending…') : mode === 'CANCEL' ? 'Cancel order' : 'Send request'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** Takes the customer back to Stripe to pay for an unpaid order. Resolves 'paid' when the payment had already gone through. */
+export async function resumeCardCheckout(orderId: string) {
+  const response = await api<{ checkoutUrl?: string; paid?: boolean }>(`/orders/${orderId}/checkout`, { method: 'POST' });
+  if (response.checkoutUrl) {
+    window.location.assign(response.checkoutUrl);
+    return 'redirecting' as const;
+  }
+  return 'paid' as const;
+}
+
+function CancellationStatus({ order, busy, onWithdraw, onShowPolicy }: { order: Order; busy: boolean; onWithdraw: () => void; onShowPolicy: () => void }) {
+  const request = order.cancellationRequest;
+  const restaurantName = order.restaurantName || 'The restaurant';
+  if (request?.status === 'PENDING' && order.cancellation?.action === 'WITHDRAW_REQUEST') {
+    return (
+      <div className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-950" role="status">
+        <p className="font-bold">You asked {restaurantName} to cancel this order.</p>
+        {request.reason && <p className="mt-0.5 text-amber-900">Reason: {request.reason}</p>}
+        <p className="mt-1 text-amber-900">{order.cancellation.message} You will get a notification with the answer.</p>
+        <button type="button" className="mt-2 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-60" disabled={busy} onClick={onWithdraw}>{busy ? 'Withdrawing…' : 'Withdraw request'}</button>
+      </div>
+    );
+  }
+  if (request?.status === 'DECLINED' && activeOrderStatuses.includes(order.status)) {
+    return (
+      <div className="mt-3 rounded-xl bg-slate-100 p-3 text-sm text-slate-700">
+        <p className="font-bold text-ink">Your cancellation request was declined, so the order is going ahead.</p>
+        {request.responseNote && <p className="mt-0.5">{request.responseNote}</p>}
+      </div>
+    );
+  }
+  if (!order.cancellation || !activeOrderStatuses.includes(order.status)) return null;
+  return (
+    <p className="mt-2 text-xs text-slate-500">
+      {order.cancellation.message}{' '}
+      <button type="button" className="font-bold text-brand underline-offset-2 hover:underline" onClick={onShowPolicy}>Cancellation policy</button>
+    </p>
+  );
+}
+
 function OrderProgress({ status }: { status: string }) {
   const current = orderProgressSteps.findIndex((step) => step.status === status);
   if (current < 0) return null;
@@ -1768,7 +2051,7 @@ function OrderDetails({ detail }: { detail: OrderDetail }) {
         <ol className="mt-2 space-y-3 border-l-2 border-sage pl-4">
           {events.map((event, index) => (
             <li key={`${event.status}-${event.createdAt}-${index}`} className="text-sm">
-              <p className="font-bold">{orderProgressSteps.find((step) => step.status === event.status)?.label || (event.status === 'CANCELLED' ? 'Cancelled' : event.status)}</p>
+              <p className="font-bold">{orderEventTitle(event)}</p>
               <p className="text-xs text-slate-500">{new Date(event.createdAt).toLocaleString('en-MY', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })} · {eventActorLabel[event.actorRole] || 'Mahbub'}</p>
               {event.note && <p className="mt-0.5 text-xs text-slate-600">{event.note}</p>}
             </li>
@@ -1779,16 +2062,27 @@ function OrderDetails({ detail }: { detail: OrderDetail }) {
   );
 }
 
-export function OrdersPanel({ onOrderDelivered }: { onOrderDelivered?: () => void }) {
+export function OrdersPanel({ onOrderDelivered, onGetHelp }: { onOrderDelivered?: () => void; onGetHelp?: (orderId: string) => void }) {
   const [orders, setOrders] = useState<Order[] | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [reviewing, setReviewing] = useState<{ orderId: string; target: ReviewTarget } | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, OrderDetail>>({});
-  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [cancelDialog, setCancelDialog] = useState<{ order: Order; mode: 'CANCEL' | 'REQUEST' } | null>(null);
+  const [dialogError, setDialogError] = useState('');
+  const [policyOpen, setPolicyOpen] = useState(false);
+  // Lets the cancel dialog warn before a cancellation pauses cash on delivery.
+  const [cashOnDelivery, setCashOnDelivery] = useState<CashOnDelivery | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const previousStatuses = useRef<Map<string, string>>(new Map());
+
+  function loadCashStanding() {
+    return api<CheckoutOptions>('/checkout/options')
+      .then((response) => setCashOnDelivery(response.cashOnDelivery))
+      .catch(() => undefined);
+  }
 
   async function loadDetail(orderId: string) {
     const detail = await api<OrderDetail>(`/orders/${orderId}`);
@@ -1809,6 +2103,7 @@ export function OrdersPanel({ onOrderDelivered }: { onOrderDelivered?: () => voi
 
   useEffect(() => {
     load().catch((requestError) => setError(errorMessage(requestError)));
+    void loadCashStanding();
   }, []);
 
   const hasActiveOrders = Boolean(orders?.some((order) => activeOrderStatuses.includes(order.status)));
@@ -1824,26 +2119,87 @@ export function OrdersPanel({ onOrderDelivered }: { onOrderDelivered?: () => voi
     if (!details[orderId]) await loadDetail(orderId).catch((requestError) => setError(errorMessage(requestError)));
   }
 
-  async function cancelOrder(order: Order) {
-    const refundNote = order.paymentMethod === 'STRIPE' && order.paymentStatus === 'PAID' ? ' Your card payment will be refunded in full.' : '';
-    if (!window.confirm(`Cancel your order from ${order.restaurantName || 'this restaurant'}?${refundNote}`)) return;
-    setCancellingId(order.id);
+  function forgetDetail(orderId: string) {
+    setDetails((current) => {
+      const next = { ...current };
+      delete next[orderId];
+      return next;
+    });
+  }
+
+  // Coming back from Stripe with the browser's Back button can restore this page as it was.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      setBusyId(null);
+      void load().catch(() => undefined);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
+  function openCancelDialog(order: Order, mode: 'CANCEL' | 'REQUEST') {
+    setDialogError('');
+    setCancelDialog({ order, mode });
+  }
+
+  async function submitCancellation(reason: string) {
+    if (!cancelDialog) return;
+    const { order, mode } = cancelDialog;
+    const reference = order.id.slice(0, 8).toUpperCase();
+    setBusyId(order.id);
+    setDialogError(''); setError(''); setNotice('');
+    try {
+      if (mode === 'CANCEL') {
+        const response = await api<{ order?: { paymentStatus?: string } }>(`/orders/${order.id}/cancel`, { method: 'POST', body: JSON.stringify(reason ? { reason } : {}) });
+        // Described from the API's answer: the payment may have changed since this list loaded.
+        const paymentStatus = response.order?.paymentStatus;
+        const refundNote = paymentStatus === 'REFUND_PENDING' || paymentStatus === 'REFUNDED'
+          ? ' Your card payment is being refunded in full.'
+          : paymentStatus === 'UNPAID' ? ' You were not charged.' : '';
+        setNotice(`Order ${reference} was cancelled.${refundNote}`);
+      } else {
+        await api(`/orders/${order.id}/cancellation-request`, { method: 'POST', body: JSON.stringify({ reason }) });
+        setNotice(`We asked ${order.restaurantName || 'the restaurant'} to cancel order ${reference}. You will get a notification with the answer.`);
+      }
+      setCancelDialog(null);
+      forgetDetail(order.id);
+    } catch (requestError) {
+      setDialogError(errorMessage(requestError));
+    } finally {
+      setBusyId(null);
+      await load().catch(() => undefined);
+      void loadCashStanding();
+    }
+  }
+
+  async function withdrawRequest(order: Order) {
+    setBusyId(order.id);
     setError(''); setNotice('');
     try {
-      if (order.paymentStatus === 'UNPAID') await api(`/orders/${order.id}/cancel-unpaid`, { method: 'POST' });
-      else await api(`/orders/${order.id}/cancel`, { method: 'POST', body: JSON.stringify({}) });
-      setNotice(`Order ${order.id.slice(0, 8).toUpperCase()} was cancelled.${refundNote}`);
-      setDetails((current) => {
-        const next = { ...current };
-        delete next[order.id];
-        return next;
-      });
+      await api(`/orders/${order.id}/cancellation-request`, { method: 'DELETE' });
+      setNotice(`You withdrew your cancellation request, so order ${order.id.slice(0, 8).toUpperCase()} is going ahead.`);
+      forgetDetail(order.id);
     } catch (requestError) {
       setError(errorMessage(requestError));
     } finally {
-      setCancellingId(null);
+      setBusyId(null);
       await load().catch(() => undefined);
     }
+  }
+
+  async function finishPayment(order: Order) {
+    setBusyId(order.id);
+    setError(''); setNotice('');
+    try {
+      // The button stays busy while the browser leaves for Stripe.
+      if ((await resumeCardCheckout(order.id)) === 'redirecting') return;
+      setNotice('Your card payment had already gone through. Your order is with the restaurant.');
+    } catch (requestError) {
+      setError(errorMessage(requestError));
+    }
+    setBusyId(null);
+    await load().catch(() => undefined);
   }
 
   return (
@@ -1862,7 +2218,9 @@ export function OrdersPanel({ onOrderDelivered }: { onOrderDelivered?: () => voi
             const activeTarget = reviewing?.orderId === order.id ? reviewing.target : null;
             const hasReview = Boolean(order.restaurantReviewed ?? order.reviewed) || Boolean(order.riderReviewed);
             const isActive = activeOrderStatuses.includes(order.status);
-            const canCancel = order.status === 'PENDING';
+            const awaitingPayment = order.status === 'PENDING' && order.paymentStatus === 'UNPAID';
+            const cancellationAction = order.cancellation?.action;
+            const rowBusy = busyId === order.id;
             const detail = details[order.id];
             return (
               <div key={order.id} className={`rounded-2xl border p-5 ${isActive ? 'border-brand bg-cream/40' : 'border-sage'}`}>
@@ -1889,9 +2247,13 @@ export function OrdersPanel({ onOrderDelivered }: { onOrderDelivered?: () => voi
                   Payment: {order.paymentMethod === 'STRIPE' ? 'Stripe' : 'Cash on delivery'}
                   {[orderPaymentNote(order), disputeStatusNote(order.disputeStatus)].filter(Boolean).map((note) => ` · ${note}`)}
                 </p>
+                <CancellationStatus order={order} busy={rowBusy} onWithdraw={() => void withdrawRequest(order)} onShowPolicy={() => setPolicyOpen(true)} />
                 <div className="mt-3 flex flex-wrap gap-2">
+                  {awaitingPayment && <button type="button" className="rounded-lg bg-brand px-3 py-2 text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-50" disabled={rowBusy} onClick={() => void finishPayment(order)}>{rowBusy ? 'Opening Stripe…' : 'Finish payment'}</button>}
                   <button type="button" className="rounded-lg border border-sage px-3 py-2 text-sm font-bold text-brand hover:bg-sage" aria-expanded={expandedId === order.id} onClick={() => void toggleDetails(order.id)}>{expandedId === order.id ? 'Hide details' : 'Details & timeline'}</button>
-                  {canCancel && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-50" disabled={cancellingId === order.id} onClick={() => void cancelOrder(order)}>{cancellingId === order.id ? 'Cancelling…' : 'Cancel order'}</button>}
+                  {cancellationAction === 'CANCEL' && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-50" disabled={rowBusy} onClick={() => openCancelDialog(order, 'CANCEL')}>Cancel order</button>}
+                  {cancellationAction === 'REQUEST' && <button type="button" className="rounded-lg border border-red-200 px-3 py-2 text-sm font-bold text-red-700 hover:bg-red-50 disabled:opacity-50" disabled={rowBusy} onClick={() => openCancelDialog(order, 'REQUEST')}>Ask to cancel</button>}
+                  {onGetHelp && !awaitingPayment && <button type="button" className="rounded-lg px-3 py-2 text-sm font-bold text-slate-600 hover:bg-slate-100" onClick={() => onGetHelp(order.id)}>Get help</button>}
                 </div>
                 {expandedId === order.id && (detail ? <OrderDetails detail={detail} /> : <p className="mt-4 text-sm text-slate-500">Loading details…</p>)}
                 {order.status === 'DELIVERED' && (
@@ -1934,6 +2296,19 @@ export function OrdersPanel({ onOrderDelivered }: { onOrderDelivered?: () => voi
           })}
         </div>
       )}
+      {cancelDialog && (
+        <CustomerCancelDialog
+          key={`${cancelDialog.order.id}:${cancelDialog.mode}`}
+          order={cancelDialog.order}
+          mode={cancelDialog.mode}
+          busy={busyId === cancelDialog.order.id}
+          error={dialogError}
+          cashWarning={cashCancellationWarning(cancelDialog.order, cancelDialog.mode, cashOnDelivery)}
+          onClose={() => setCancelDialog(null)}
+          onConfirm={(reason) => void submitCancellation(reason)}
+        />
+      )}
+      {policyOpen && <CancellationPolicyDialog cashRule={cashOnDelivery} onClose={() => setPolicyOpen(false)} />}
     </PanelShell>
   );
 }

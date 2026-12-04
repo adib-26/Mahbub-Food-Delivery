@@ -3,7 +3,7 @@ import { api } from './api';
 import { ReviewForm, reviewTargetLabel, type ReviewTarget } from './reviewForm';
 
 type Category = 'ORDER_UPDATE' | 'PROMOTION' | 'OPERATIONAL';
-type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'ORDER_CANCELLED' | 'PROMOTION';
+type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'ORDER_CANCELLED' | 'CANCELLATION_DECLINED' | 'PROMOTION';
 
 type ReviewStatus = {
   available: boolean;
@@ -57,6 +57,7 @@ const typeMeta: Record<NotificationType, { label: string; description: string; i
   RIDER_ASSIGNED: { label: 'Rider assigned', description: 'A rider is on the way', icon: '⌁', tone: 'bg-violet-100 text-violet-700' },
   DELIVERED: { label: 'Delivered', description: 'The order reached its destination', icon: '●', tone: 'bg-emerald-100 text-emerald-700' },
   ORDER_CANCELLED: { label: 'Order cancelled', description: 'The order was cancelled', icon: '×', tone: 'bg-rose-100 text-rose-700' },
+  CANCELLATION_DECLINED: { label: 'Cancellation declined', description: 'The restaurant is going ahead with an order', icon: '!', tone: 'bg-amber-100 text-amber-700' },
   PROMOTION: { label: 'Promotion', description: 'A timely offer or campaign', icon: '%', tone: 'bg-amber-100 text-amber-700' },
 };
 

@@ -32,6 +32,9 @@ export function App() {
   const [user, setUser] = useState<CustomerUser | null>(null);
   const [loading, setLoading] = useState(true);
   const [sessionNotice, setSessionNotice] = useState('');
+  // True while the session could not be checked because the API was unreachable.
+  const [unreachable, setUnreachable] = useState(false);
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
   const isPublicRoute = ['/verify-email', '/forgot-password', '/reset-password', '/authority/login'].includes(path);
 
   const navigate = (nextPath: string) => {
@@ -77,6 +80,7 @@ export function App() {
 
   useEffect(() => {
     let active = true;
+    let retryTimer: number | undefined;
 
     if (isPublicRoute) {
       setLoading(false);
@@ -88,13 +92,22 @@ export function App() {
     setLoading(true);
     api<{ user: ApiUser }>('/me')
       .then((response) => {
-        if (active) setUser(toCustomerUser(response.user));
+        if (!active) return;
+        setUnreachable(false);
+        setUser(toCustomerUser(response.user));
       })
       .catch((requestError) => {
-        // No session (or it ended): show sign-in. Other failures, such as the API being
-        // unreachable, also land here, and a reload restores the session once it recovers.
-        if (requestError instanceof ApiError && requestError.status === 401) clearSession();
-        if (active) setUser(null);
+        if (!active) return;
+        // Only a 401 means there is no session. Anything else (offline, the API restarting or
+        // rate limiting) keeps the session and tries again, instead of asking to sign in.
+        if (requestError instanceof ApiError && requestError.status === 401) {
+          clearSession();
+          setUnreachable(false);
+          setUser(null);
+          return;
+        }
+        setUnreachable(true);
+        retryTimer = window.setTimeout(() => setRestoreAttempt((attempt) => attempt + 1), 5_000);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -102,8 +115,9 @@ export function App() {
 
     return () => {
       active = false;
+      window.clearTimeout(retryTimer);
     };
-  }, [isPublicRoute]);
+  }, [isPublicRoute, restoreAttempt]);
 
   if (path === '/verify-email') return <VerifyEmail onContinue={() => navigate('/')} />;
   if (path === '/forgot-password') return <ForgotPassword onBack={() => navigate('/')} />;
@@ -118,6 +132,25 @@ export function App() {
         onBack={() => navigate('/')}
       />
     );
+
+  if (unreachable && !user) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-cream px-5 text-center text-ink">
+        <div role="alert">
+          <h1 className="text-3xl font-black">We can’t reach Mahbub right now</h1>
+          <p className="mt-2 text-slate-500">Check your connection. We’ll try again automatically every few seconds.</p>
+          <button
+            type="button"
+            className="mt-6 rounded-xl bg-brand px-5 py-3 font-bold text-white disabled:opacity-60"
+            disabled={loading}
+            onClick={() => setRestoreAttempt((attempt) => attempt + 1)}
+          >
+            {loading ? 'Trying again…' : 'Try again now'}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (loading) {
     return <div className="grid min-h-screen place-items-center bg-cream text-ink">Loading your account…</div>;

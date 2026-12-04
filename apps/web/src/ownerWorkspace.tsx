@@ -81,10 +81,22 @@ type RestaurantOrder = {
   customerPhone: string | null;
   riderName?: string | null;
   pickedUpAt?: string | null;
+  // The customer asked to cancel after the restaurant accepted. PENDING needs an answer.
+  cancellationRequest?: {
+    status: 'PENDING' | 'APPROVED' | 'DECLINED' | 'WITHDRAWN';
+    reason: string | null;
+    requestedAt: string | null;
+    respondedAt: string | null;
+    responseNote: string | null;
+  } | null;
   items: Array<{ itemName: string; quantity: number; lineTotalCents: number; selections?: OrderSelection[] }>;
 };
 
-type OwnerOrderAction = 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY' | 'CANCEL';
+type OwnerOrderAction = 'ACCEPT' | 'REJECT' | 'PREPARE' | 'READY' | 'CANCEL' | 'APPROVE_CANCELLATION' | 'DECLINE_CANCELLATION';
+
+function hasOpenCancellationRequest(order: RestaurantOrder) {
+  return order.cancellationRequest?.status === 'PENDING' && ['CONFIRMED', 'PREPARING', 'READY'].includes(order.status);
+}
 
 const ownerOrderStatusStyles: Record<string, string> = {
   PENDING: 'bg-amber-100 text-amber-800',
@@ -132,6 +144,12 @@ const rejectionReasons = [
   'We cannot deliver to this address.',
 ];
 
+// Full sentences: the customer reads them when their cancellation request is declined.
+const declineCancellationReasons = [
+  'Your food is already being prepared.',
+  'Your order is ready and waiting for a rider.',
+];
+
 
 function formatOrderDate(value: string) {
   return new Date(value).toLocaleString('en-MY', {
@@ -150,10 +168,11 @@ function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: stri
   const [busyId, setBusyId] = useState('');
   const [view, setView] = useState<'active' | 'history'>('active');
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
-  const [cancelling, setCancelling] = useState<{ order: RestaurantOrder; action: 'REJECT' | 'CANCEL' } | null>(null);
+  const [cancelling, setCancelling] = useState<{ order: RestaurantOrder; action: 'REJECT' | 'CANCEL' | 'APPROVE_CANCELLATION' | 'DECLINE_CANCELLATION' } | null>(null);
   const [alertsOn, setAlertsOn] = useState(() => localStorage.getItem(alertPreferenceKey) === 'on');
   const [now, setNow] = useState(() => Date.now());
   const knownPendingIds = useRef<Set<string> | null>(null);
+  const knownRequestIds = useRef<Set<string> | null>(null);
   const requestSeq = useRef(0);
 
   async function loadOrders() {
@@ -174,6 +193,20 @@ function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: stri
       }
     }
     knownPendingIds.current = new Set(pending.map((order) => order.id));
+    // A customer waiting to hear whether their order is cancelled gets the same alert as a new order.
+    const requests = response.orders.filter(hasOpenCancellationRequest);
+    if (knownRequestIds.current) {
+      const freshRequests = requests.filter((order) => !knownRequestIds.current!.has(order.id));
+      if (freshRequests.length) {
+        playAlertChime();
+        showBrowserNotification(
+          freshRequests.length === 1 ? `A customer asked to cancel an order at ${restaurantName}` : `${freshRequests.length} customers asked to cancel orders at ${restaurantName}`,
+          freshRequests.map((order) => `Order ${order.id.slice(0, 8).toUpperCase()}${order.cancellationRequest?.reason ? ` · ${order.cancellationRequest.reason}` : ''}`).join('\n'),
+          `mahbub-cancellation-request-${restaurantId}`,
+        );
+      }
+    }
+    knownRequestIds.current = new Set(requests.map((order) => order.id));
     setOrders(response.orders);
     setLastUpdated(new Date());
     setPollError('');
@@ -193,13 +226,15 @@ function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: stri
   usePolling(() => setNow(Date.now()), 30_000);
 
   const pendingCount = orders?.filter((order) => order.status === 'PENDING').length || 0;
+  const requestCount = orders?.filter(hasOpenCancellationRequest).length || 0;
+  const attentionCount = pendingCount + requestCount;
   useEffect(() => {
     const baseTitle = document.title.replace(/^\(\d+\) /, '');
-    document.title = pendingCount ? `(${pendingCount}) ${baseTitle}` : baseTitle;
+    document.title = attentionCount ? `(${attentionCount}) ${baseTitle}` : baseTitle;
     return () => {
       document.title = document.title.replace(/^\(\d+\) /, '');
     };
-  }, [pendingCount]);
+  }, [attentionCount]);
 
   async function enableAlerts() {
     unlockAlertSound();
@@ -229,11 +264,17 @@ function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: stri
         body: JSON.stringify(note ? { action, note } : { action }),
       });
       setCancelling(null);
-      const refunded = (action === 'REJECT' || action === 'CANCEL') && order.paymentMethod === 'STRIPE' && order.paymentStatus === 'PAID';
+      const reference = order.id.slice(0, 8).toUpperCase();
+      const cancels = action === 'REJECT' || action === 'CANCEL' || action === 'APPROVE_CANCELLATION';
+      const refunded = cancels && order.paymentMethod === 'STRIPE' && order.paymentStatus === 'PAID';
       setNotice(
-        action === 'REJECT' || action === 'CANCEL'
-          ? `Order ${order.id.slice(0, 8).toUpperCase()} was cancelled and the customer was told why.${refunded ? ' Their card payment is being refunded.' : ''}`
-          : `Order ${order.id.slice(0, 8).toUpperCase()} is now ${(ownerOrderStatusLabels[{ ACCEPT: 'CONFIRMED', PREPARE: 'PREPARING', READY: 'READY' }[action]] || '').toLowerCase()}.`,
+        action === 'APPROVE_CANCELLATION'
+          ? `Order ${reference} was cancelled at the customer’s request.${refunded ? ' Their card payment is being refunded.' : ''}`
+          : action === 'DECLINE_CANCELLATION'
+            ? `The customer was told that order ${reference} is going ahead.`
+            : cancels
+              ? `Order ${reference} was cancelled and the customer was told why.${refunded ? ' Their card payment is being refunded.' : ''}`
+              : `Order ${reference} is now ${(ownerOrderStatusLabels[{ ACCEPT: 'CONFIRMED', PREPARE: 'PREPARING', READY: 'READY' }[action as 'ACCEPT' | 'PREPARE' | 'READY']] || '').toLowerCase()}.`,
       );
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to update this order.');
@@ -244,7 +285,7 @@ function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: stri
   }
 
   function onAction(order: RestaurantOrder, action: OwnerOrderAction) {
-    if (action === 'REJECT' || action === 'CANCEL') setCancelling({ order, action });
+    if (action === 'REJECT' || action === 'CANCEL' || action === 'APPROVE_CANCELLATION' || action === 'DECLINE_CANCELLATION') setCancelling({ order, action });
     else void updateOrder(order, action);
   }
 
@@ -293,6 +334,11 @@ function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: stri
       {pollError && <p className="mb-5 rounded-2xl bg-amber-50 p-4 text-sm font-medium text-amber-900" role="alert">Could not refresh the queue ({pollError}). Showing the last orders received; retrying automatically.</p>}
       {error && <p className="mb-5 rounded-2xl bg-red-50 p-4 text-sm font-medium text-red-700" role="alert">{error}</p>}
       {notice && <p className="mb-5 rounded-2xl bg-emerald-50 p-4 text-sm font-medium text-emerald-800" role="status">{notice}</p>}
+      {requestCount > 0 && (
+        <p className="mb-5 rounded-2xl bg-red-50 p-4 text-sm font-bold text-red-800" role="alert">
+          {requestCount === 1 ? 'A customer asked to cancel an order.' : `${requestCount} customers asked to cancel orders.`} Approve or decline it below; the customer is waiting for your answer.
+        </p>
+      )}
       <div className="mb-4 flex gap-2" role="group" aria-label="Order list">
         {(['active', 'history'] as const).map((option) => (
           <button key={option} type="button" aria-pressed={view === option} className={`rounded-full px-4 py-2 text-sm font-bold transition ${view === option ? 'bg-ink text-white' : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50'}`} onClick={() => setView(option)}>
@@ -309,7 +355,7 @@ function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: stri
           {visibleOrders.map((order) => <RestaurantOrderCard key={order.id} order={order} busyId={busyId} now={now} onAction={onAction} />)}
         </div>
       )}
-      {cancelling && (
+      {cancelling && (cancelling.action === 'REJECT' || cancelling.action === 'CANCEL' ? (
         <CancelOrderDialog
           order={cancelling.order}
           action={cancelling.action}
@@ -317,8 +363,61 @@ function RestaurantOrders({ restaurantId, restaurantName }: { restaurantId: stri
           onClose={() => setCancelling(null)}
           onConfirm={(reason) => void updateOrder(cancelling.order, cancelling.action, reason)}
         />
-      )}
+      ) : (
+        <CancellationRequestDialog
+          order={cancelling.order}
+          action={cancelling.action}
+          busy={busyId === `${cancelling.order.id}:${cancelling.action}`}
+          onClose={() => setCancelling(null)}
+          onConfirm={(note) => void updateOrder(cancelling.order, cancelling.action, note)}
+        />
+      ))}
     </div>
+  );
+}
+
+function CancellationRequestDialog({ order, action, busy, onClose, onConfirm }: { order: RestaurantOrder; action: 'APPROVE_CANCELLATION' | 'DECLINE_CANCELLATION'; busy: boolean; onClose: () => void; onConfirm: (note?: string) => void }) {
+  const [choice, setChoice] = useState(declineCancellationReasons[0]);
+  const [otherReason, setOtherReason] = useState('');
+  const declining = action === 'DECLINE_CANCELLATION';
+  const reason = choice === 'other' ? otherReason.trim() : choice;
+  const refunds = order.paymentMethod === 'STRIPE' && (order.paymentStatus === 'PAID' || order.paymentStatus === 'PARTIALLY_REFUNDED');
+  const customerReason = order.cancellationRequest?.reason;
+  return (
+    <Modal title={declining ? 'Keep this order?' : 'Cancel at the customer’s request?'} eyebrow={`Order ${order.id.slice(0, 8).toUpperCase()}`} onClose={onClose}>
+      <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); if (!declining) onConfirm(); else if (reason.length >= 3) onConfirm(reason); }}>
+        {customerReason && <p className="rounded-xl bg-cream p-3 text-sm text-slate-700"><span className="font-bold text-ink">The customer said:</span> {customerReason}</p>}
+        {declining ? (
+          <>
+            <p className="text-sm text-slate-600">The order goes ahead and the customer is told why it could not be cancelled.</p>
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-bold text-slate-700">Reason</legend>
+              {[...declineCancellationReasons, 'other'].map((option) => (
+                <label key={option} className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 text-sm ${choice === option ? 'border-brand bg-cream' : 'border-slate-200'}`}>
+                  <input type="radio" name="decline-cancellation-reason" className="mt-0.5" checked={choice === option} onChange={() => setChoice(option)} />
+                  <span>{option === 'other' ? 'Another reason' : option}</span>
+                </label>
+              ))}
+            </fieldset>
+            {choice === 'other' && (
+              <label className="block text-sm font-bold text-slate-700">Tell the customer why
+                <textarea className="field mt-1 min-h-20 !mb-0" required minLength={3} maxLength={300} value={otherReason} onChange={(event) => setOtherReason(event.target.value)} />
+              </label>
+            )}
+          </>
+        ) : (
+          <p className="text-sm text-slate-600">The order is cancelled and the customer is told you agreed.{refunds ? ' Their card payment is refunded in full automatically.' : ''} This cannot be undone.</p>
+        )}
+        <div className="flex flex-col-reverse gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:justify-end">
+          <button type="button" className="rounded-xl px-5 py-3 text-sm font-bold text-slate-600 hover:bg-slate-100" onClick={onClose} disabled={busy}>Back</button>
+          {declining ? (
+            <button type="submit" className="rounded-xl bg-brand px-5 py-3 text-sm font-bold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60" disabled={busy || reason.length < 3}>{busy ? 'Saving…' : 'Keep order'}</button>
+          ) : (
+            <button type="submit" className="rounded-xl bg-red-600 px-5 py-3 text-sm font-bold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60" disabled={busy}>{busy ? 'Cancelling…' : 'Cancel order'}</button>
+          )}
+        </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -378,14 +477,17 @@ function RestaurantOrderCard({
   now: number;
   onAction: (order: RestaurantOrder, action: OwnerOrderAction) => void;
 }) {
-  const actions = ownerOrderActions[order.status] || [];
   const paymentDetail = [paymentStatusNote(order.paymentStatus), disputeStatusNote(order.disputeStatus)].filter(Boolean).join(' · ');
   const refundedCard = order.paymentMethod === 'STRIPE' && (order.paymentStatus === 'REFUNDED' || order.paymentStatus === 'REFUND_PENDING') && order.status !== 'CANCELLED';
   const acceptByMs = order.acceptBy ? new Date(order.acceptBy).getTime() - now : null;
   const placedAt = order.paidAt || order.createdAt;
   const isNew = order.status === 'PENDING';
+  const openRequest = hasOpenCancellationRequest(order);
+  const request = order.cancellationRequest;
+  // With an open request, the banner's "Agree and cancel" replaces the kitchen's own Cancel.
+  const actions = (ownerOrderActions[order.status] || []).filter(({ action }) => !(openRequest && action === 'CANCEL'));
   return (
-    <article className={`rounded-3xl bg-white p-5 shadow-sm ring-1 sm:p-6 ${isNew ? 'ring-2 ring-amber-400' : 'ring-slate-200'}`}>
+    <article className={`rounded-3xl bg-white p-5 shadow-sm ring-1 sm:p-6 ${openRequest ? 'ring-2 ring-red-400' : isNew ? 'ring-2 ring-amber-400' : 'ring-slate-200'}`}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <p className="text-xs font-bold uppercase tracking-[.16em] text-brand">Order {order.id.slice(0, 8).toUpperCase()}</p>
@@ -402,6 +504,27 @@ function RestaurantOrderCard({
         </p>
       )}
       {refundedCard && <p className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-sm font-bold text-red-700">The card payment for this order was refunded. Do not prepare it; reject or cancel it instead.</p>}
+      {openRequest && (
+        <div className="mt-3 rounded-2xl bg-red-50 p-4 text-sm text-red-900" role="alert">
+          <p className="font-black">The customer asked to cancel this order{request?.requestedAt ? ` ${timeAgo(request.requestedAt, now)}` : ''}.</p>
+          {request?.reason && <p className="mt-1">“{request.reason}”</p>}
+          <p className="mt-1 text-red-800">Answer before you continue. If you cancel, {order.paymentMethod === 'STRIPE' ? 'the card payment is refunded in full.' : 'the customer pays nothing.'}</p>
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+            <button type="button" className="rounded-xl bg-red-600 px-4 py-2.5 font-bold text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50" disabled={Boolean(busyId)} onClick={() => onAction(order, 'APPROVE_CANCELLATION')}>
+              {busyId === `${order.id}:APPROVE_CANCELLATION` ? 'Updating…' : 'Agree and cancel'}
+            </button>
+            <button type="button" className="rounded-xl border border-red-200 bg-white px-4 py-2.5 font-bold text-red-800 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50" disabled={Boolean(busyId)} onClick={() => onAction(order, 'DECLINE_CANCELLATION')}>
+              {busyId === `${order.id}:DECLINE_CANCELLATION` ? 'Updating…' : 'Keep order'}
+            </button>
+          </div>
+        </div>
+      )}
+      {request && request.status === 'DECLINED' && order.status !== 'CANCELLED' && (
+        <p className="mt-3 rounded-xl bg-slate-50 px-3 py-2 text-sm text-slate-600"><span className="font-bold text-ink">Cancellation request declined.</span> {request.responseNote}</p>
+      )}
+      {request && request.status === 'APPROVED' && order.status === 'CANCELLED' && (
+        <p className="mt-3 rounded-xl bg-slate-50 px-3 py-2 text-sm text-slate-600">Cancelled at the customer’s request{request.reason ? `: “${request.reason}”` : '.'}</p>
+      )}
       <p className="mt-2 text-sm font-semibold text-slate-600">Payment: {paymentMethodLabel(order.paymentMethod)}{order.paymentMethod === 'CASH' ? ` · rider collects ${formatMoney(order.totalCents)}` : ''}{paymentDetail ? ` · ${paymentDetail}` : ''}</p>
       <ul className="mt-4 space-y-2 rounded-2xl bg-cream/60 p-4 text-sm text-slate-700">
         {order.items.map((item, index) => (
@@ -428,11 +551,14 @@ function RestaurantOrderCard({
         {actions.map(({ action, label }) => {
           const actionBusy = busyId === `${order.id}:${action}`;
           const destructive = action === 'REJECT' || action === 'CANCEL';
+          // The kitchen answers an open cancellation request before cooking moves on.
+          const waitsForAnswer = openRequest && !destructive;
           return <button
             key={action}
             type="button"
             className={`rounded-xl px-4 py-3 font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${destructive ? 'border border-red-200 text-red-700 hover:bg-red-50 sm:ml-auto' : 'bg-brand text-white hover:bg-emerald-800'}`}
-            disabled={Boolean(busyId) || (refundedCard && !destructive)}
+            disabled={Boolean(busyId) || (refundedCard && !destructive) || waitsForAnswer}
+            title={waitsForAnswer ? 'Answer the customer’s cancellation request first.' : undefined}
             onClick={() => onAction(order, action)}
           >
             {actionBusy ? 'Updating…' : label}

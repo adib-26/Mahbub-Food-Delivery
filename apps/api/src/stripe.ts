@@ -1,5 +1,5 @@
 import Stripe from 'stripe';
-import { publicAppUrl } from './config';
+import { appUrlFor } from './config';
 
 const checkoutExpiryMinutes = Math.min(180, Math.max(30, Number(process.env.STRIPE_CHECKOUT_EXPIRES_MINUTES) || 30));
 
@@ -84,10 +84,12 @@ export async function createOrderCheckoutSession(input: {
   restaurantName: string;
   totalCents: number;
   itemSummary: string;
+  /** Origin of the page that started checkout. Stripe sends the customer back there when it is trusted. */
+  returnOrigin?: string;
 }) {
   const stripe = getStripe();
   if (!stripe) throw new StripeConfigError();
-  const appUrl = publicAppUrl();
+  const appUrl = appUrlFor(input.returnOrigin);
   const expiresAt = Math.floor(Date.now() / 1000) + checkoutExpiryMinutes * 60;
   const session = await stripe.checkout.sessions.create({
     mode: 'payment',

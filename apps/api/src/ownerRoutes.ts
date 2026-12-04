@@ -1,7 +1,9 @@
 import {
   EmailNotVerifiedError,
   addOrderStatusEvent,
+  cancellationRequestJsonSql,
   dispatchablePaymentSql,
+  hasOpenCancellationRequest,
   queueOrderNotification,
   restaurantOrderActionSchema,
   restoreLoyaltyRewardForOrder,
@@ -574,6 +576,7 @@ router.get('/owner/orders', auth, async (req, res, next) => {
               COALESCE(NULLIF(o.delivery_address->>'phone', ''), customer.phone) AS "customerPhone",
               rider.full_name AS "riderName",
               (SELECT MAX(e.created_at) FROM order_status_events e WHERE e.order_id=o.id AND e.status='PICKED_UP') AS "pickedUpAt",
+              ${cancellationRequestJsonSql} AS "cancellationRequest",
               COALESCE((SELECT json_agg(json_build_object('itemName', oi.item_name, 'quantity', oi.quantity, 'lineTotalCents', oi.line_total_cents, 'selections', oi.selections) ORDER BY oi.created_at)
                         FROM order_items oi WHERE oi.order_id=o.id), '[]'::json) AS items
        FROM orders o
@@ -603,6 +606,9 @@ const ownerOrderTransitions = {
   READY: { from: ['PREPARING'], to: 'READY' },
   // An accepted order can still be cancelled (sold out, kitchen problem) until a rider takes it.
   CANCEL: { from: ['CONFIRMED', 'PREPARING', 'READY'], to: 'CANCELLED' },
+  // The answer to a customer's cancellation request: cancel and refund, or keep the order.
+  APPROVE_CANCELLATION: { from: ['CONFIRMED', 'PREPARING', 'READY'], to: 'CANCELLED' },
+  DECLINE_CANCELLATION: { from: ['CONFIRMED', 'PREPARING', 'READY'], to: null },
 } as const;
 
 router.patch('/owner/orders/:id', auth, async (req, res, next) => {
@@ -617,8 +623,10 @@ router.patch('/owner/orders/:id', auth, async (req, res, next) => {
         await client.query<{
           id: string; user_id: string; status: string; payment_method: string; payment_status: string;
           total_cents: number; rider_user_id: string | null; created_at: Date; paid_at: Date | null;
+          cancellation_request_status: string | null;
         }>(
-          `SELECT o.id, o.user_id, o.status, o.payment_method, o.payment_status, o.total_cents, o.rider_user_id, o.created_at, o.paid_at
+          `SELECT o.id, o.user_id, o.status, o.payment_method, o.payment_status, o.total_cents, o.rider_user_id, o.created_at, o.paid_at,
+                  o.cancellation_request_status
            FROM orders o JOIN restaurants r ON r.id=o.restaurant_id
            WHERE o.id=$1 AND o.restaurant_id=$2 AND o.created_at >= COALESCE(r.owner_assigned_at, r.created_at)
            FOR UPDATE OF o`,
@@ -627,16 +635,52 @@ router.patch('/owner/orders/:id', auth, async (req, res, next) => {
       ).rows[0];
       if (!current) return undefined;
       if (current.payment_status === 'UNPAID') throw new OrderValidationError('This order is still waiting for Stripe payment');
-      if (!(transition.from as readonly string[]).includes(current.status) || (body.action === 'CANCEL' && current.rider_user_id)) {
+      const openRequest = hasOpenCancellationRequest({
+        status: current.status,
+        paymentMethod: current.payment_method,
+        paymentStatus: current.payment_status,
+        totalCents: current.total_cents,
+        riderUserId: current.rider_user_id,
+        cancellationRequestStatus: current.cancellation_request_status,
+      });
+      const answersRequest = body.action === 'APPROVE_CANCELLATION' || body.action === 'DECLINE_CANCELLATION';
+      if (answersRequest && !openRequest) {
+        throw new OrderValidationError(
+          current.status === 'CANCELLED'
+            ? 'This order was already cancelled.'
+            : current.rider_user_id
+              ? 'A rider already has this order, so the cancellation request was closed.'
+              : 'There is no open cancellation request for this order.',
+        );
+      }
+      // The customer is waiting to hear whether the order goes ahead, so the kitchen answers first.
+      if (openRequest && (body.action === 'PREPARE' || body.action === 'READY')) {
+        throw new OrderValidationError('The customer asked to cancel this order. Approve or decline the request first.');
+      }
+      if (body.action === 'DECLINE_CANCELLATION') {
+        const declined = (
+          await client.query(
+            `UPDATE orders SET cancellation_request_status='DECLINED', cancellation_responded_at=now(), cancellation_response_note=$2, updated_at=now()
+             WHERE id=$1
+             RETURNING id, status, payment_status AS "paymentStatus", updated_at AS "updatedAt"`,
+            [current.id, body.note],
+          )
+        ).rows[0];
+        await addOrderStatusEvent(client, current.id, current.status, req.userId!, body.note, 'CANCELLATION_DECLINED');
+        const notificationId = await queueOrderNotification(client, current.id, 'CANCELLATION_DECLINED', req.userId, body.note);
+        return { ...declined, notificationId, refundsPayment: false };
+      }
+      const nextStatus: string = transition.to ?? current.status;
+      if (!(transition.from as readonly string[]).includes(current.status) || ((body.action === 'CANCEL' || body.action === 'APPROVE_CANCELLATION') && current.rider_user_id)) {
         throw new OrderValidationError(
           current.status === 'CANCELLED'
             ? 'This order was already cancelled.'
             : body.action === 'CANCEL'
               ? 'A rider already has this order, so it can no longer be cancelled from the kitchen.'
-              : `This order cannot be marked ${transition.to.toLowerCase()} right now`,
+              : `This order cannot be marked ${nextStatus.toLowerCase()} right now`,
         );
       }
-      if (transition.to !== 'CANCELLED') {
+      if (nextStatus !== 'CANCELLED') {
         // Never cook (or hand to a rider) an order whose card payment was refunded.
         if (current.payment_method === 'STRIPE' && current.payment_status !== 'PAID' && current.payment_status !== 'PARTIALLY_REFUNDED') {
           throw new OrderValidationError('The card payment for this order was refunded, so it cannot go ahead. Reject or cancel it instead.');
@@ -646,21 +690,37 @@ router.patch('/owner/orders/:id', auth, async (req, res, next) => {
         }
       }
       // Cancelling a card order refunds the customer, and any redeemed loyalty reward is returned.
-      const refundsPayment = transition.to === 'CANCELLED' && isRefundableCardPayment(current);
+      // Cancelling for any reason also settles an open cancellation request from the customer.
+      // Only agreeing to that request counts as the customer's cancellation (cash-order limits).
+      const refundsPayment = nextStatus === 'CANCELLED' && isRefundableCardPayment(current);
       const updated = (
         await client.query(
-          `UPDATE orders SET status=$2, payment_status=CASE WHEN $3 THEN 'REFUND_PENDING' ELSE payment_status END, updated_at=now()
+          `UPDATE orders
+           SET status=$2, payment_status=CASE WHEN $3 THEN 'REFUND_PENDING' ELSE payment_status END,
+               cancellation_request_status=CASE WHEN $4 AND cancellation_request_status='PENDING' THEN 'APPROVED' ELSE cancellation_request_status END,
+               cancellation_responded_at=CASE WHEN $4 AND cancellation_request_status='PENDING' THEN now() ELSE cancellation_responded_at END,
+               customer_cancelled_at=CASE WHEN $5 THEN now() ELSE customer_cancelled_at END,
+               updated_at=now()
            WHERE id=$1
            RETURNING id, status, payment_status AS "paymentStatus", updated_at AS "updatedAt"`,
-          [current.id, transition.to, refundsPayment],
+          [current.id, nextStatus, refundsPayment, nextStatus === 'CANCELLED', body.action === 'APPROVE_CANCELLATION'],
         )
       ).rows[0];
-      if (transition.to === 'CANCELLED') await restoreLoyaltyRewardForOrder(client, current.id);
-      await addOrderStatusEvent(client, current.id, transition.to, req.userId!, body.note);
-      const notificationId = transition.to === 'CONFIRMED'
+      if (nextStatus === 'CANCELLED') await restoreLoyaltyRewardForOrder(client, current.id);
+      const eventNote = body.action === 'APPROVE_CANCELLATION'
+        ? 'Cancelled at the customer’s request.'
+        : body.note;
+      await addOrderStatusEvent(client, current.id, nextStatus, req.userId!, eventNote);
+      const notificationId = nextStatus === 'CONFIRMED'
         ? await queueOrderNotification(client, current.id, 'ORDER_ACCEPTED', req.userId)
-        : transition.to === 'CANCELLED'
-          ? await queueOrderNotification(client, current.id, 'ORDER_CANCELLED', req.userId, body.note)
+        : nextStatus === 'CANCELLED'
+          ? await queueOrderNotification(
+            client,
+            current.id,
+            'ORDER_CANCELLED',
+            req.userId,
+            body.action === 'APPROVE_CANCELLATION' ? 'The restaurant agreed to your cancellation request.' : body.note,
+          )
           : undefined;
       return { ...updated, notificationId, refundsPayment };
     });

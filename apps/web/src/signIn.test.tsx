@@ -18,10 +18,11 @@ afterEach(() => {
 });
 
 describe('sign-in screens', () => {
-  it('shows the customer sign-in form when the account API cannot be reached', async () => {
+  it('offers to try again, instead of asking to sign in, when the account API cannot be reached', async () => {
     render(<App />);
-    expect(await screen.findByRole('heading', { name: /welcome back, customer/i })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /sign in as customer/i })).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: /can’t reach mahbub/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /try again/i })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /sign in as customer/i })).toBeNull();
   });
 
   it('shows the authority sign-in form on its public page', async () => {

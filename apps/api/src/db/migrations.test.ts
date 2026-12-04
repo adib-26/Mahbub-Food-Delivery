@@ -6,7 +6,12 @@ import { MIGRATION_ADVISORY_LOCK, applyVersionedMigrations, listMigrationFiles, 
 
 describe('versioned migrations', () => {
   it('lists the baseline schema once, in order', () => {
-    expect(listMigrationFiles()).toEqual(['001_schema.sql', '002_refunds_and_disputes.sql']);
+    expect(listMigrationFiles()).toEqual([
+      '001_schema.sql',
+      '002_refunds_and_disputes.sql',
+      '003_cancellation_requests.sql',
+      '004_customer_cancellations.sql',
+    ]);
     expect(pendingMigrations(['001_schema.sql', '002_next.sql'], new Set(['001_schema.sql']))).toEqual([
       '002_next.sql',
     ]);

@@ -1,8 +1,14 @@
 import {
   EmailNotVerifiedError,
   addOrderStatusEvent,
+  cancellationRequestJsonSql,
+  cancellationRequestUserLimit,
+  closeOpenCheckoutsForCustomer,
+  closeUnpaidCheckout,
   couponLimitError,
   createOrderCheckoutSession,
+  customerCancellationError,
+  customerCancellationRequestSchema,
   customerOrderCancellationSchema,
   queueOrderNotification,
   GeocodeLookupError,
@@ -31,6 +37,7 @@ import {
   isRestaurantWithinBusinessHours,
   isStripeConfigured,
   isWithinDeliveryRadius,
+  loadCashOrderStanding,
   pageAfter,
   pageLimitSchema,
   pool,
@@ -42,6 +49,7 @@ import {
   tx,
   validCoordinates,
   withMenuItemImageUrl,
+  withCustomerCancellation,
   withRestaurantImageUrls,
   z,
   type Coordinates,
@@ -357,6 +365,16 @@ router.delete('/favorites/:restaurantId', auth, async (req, res, next) => {
   }
 });
 
+// What checkout can offer this customer right now: card payment, and whether cash on delivery
+// is available under the cash-order limits (with the reason when it is not).
+router.get('/checkout/options', auth, async (req, res, next) => {
+  try {
+    return res.json({ stripeEnabled: isStripeConfigured(), cashOnDelivery: await loadCashOrderStanding(req.userId!) });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.get('/orders', auth, async (req, res, next) => {
   try {
     await expireStalePendingOrdersIfDue();
@@ -375,14 +393,15 @@ router.get('/orders', auth, async (req, res, next) => {
               )) AS "canReviewRestaurant",
               (o.status='DELIVERED' AND o.rider_user_id IS NOT NULL AND NOT EXISTS(
                 SELECT 1 FROM reviews v WHERE v.order_id=o.id AND v.user_id=o.user_id AND v.target_type='RIDER'
-              )) AS "canReviewRider"
+              )) AS "canReviewRider",
+              ${cancellationRequestJsonSql} AS "cancellationRequest"
        FROM orders o
        LEFT JOIN restaurants r ON r.id = o.restaurant_id
        LEFT JOIN users rider ON rider.id = o.rider_user_id
        WHERE o.user_id=$1 ORDER BY o.created_at DESC`,
       [req.userId],
     );
-    return res.json({ orders: orders.rows });
+    return res.json({ orders: orders.rows.map(withCustomerCancellation) });
   } catch (error) {
     next(error);
   }
@@ -408,7 +427,8 @@ router.get('/orders/:id', auth, async (req, res, next) => {
                 )) AS "canReviewRestaurant",
                 (o.status='DELIVERED' AND o.rider_user_id IS NOT NULL AND NOT EXISTS(
                   SELECT 1 FROM reviews v WHERE v.order_id=o.id AND v.user_id=o.user_id AND v.target_type='RIDER'
-                )) AS "canReviewRider"
+                )) AS "canReviewRider",
+                ${cancellationRequestJsonSql} AS "cancellationRequest"
          FROM orders o
          LEFT JOIN restaurants r ON r.id=o.restaurant_id
          LEFT JOIN users rider ON rider.id=o.rider_user_id
@@ -426,7 +446,7 @@ router.get('/orders/:id', auth, async (req, res, next) => {
       pool.query(
         // Staff names stay private: the customer sees who acted (themselves, the kitchen, the
         // rider) rather than a restaurant owner's personal name.
-        `SELECT e.status, e.note, e.created_at AS "createdAt",
+        `SELECT e.status, e.kind, e.note, e.created_at AS "createdAt",
                 CASE
                   WHEN e.actor_user_id IS NULL THEN 'SYSTEM'
                   WHEN e.actor_user_id = o.user_id THEN 'CUSTOMER'
@@ -440,7 +460,7 @@ router.get('/orders/:id', auth, async (req, res, next) => {
         [order.id],
       ),
     ]);
-    return res.json({ order, items: items.rows, events: events.rows });
+    return res.json({ order: withCustomerCancellation(order), items: items.rows, events: events.rows });
   } catch (error) {
     next(error);
   }
@@ -496,17 +516,11 @@ router.post('/orders/:id/cancel-unpaid', auth, async (req, res, next) => {
       )
     ).rows[0];
     if (!owned) return res.status(404).json({ error: 'Unpaid Stripe order not found' });
-    // Close the hosted checkout page first. Otherwise the customer could go back to the
+    // The hosted checkout page is closed first. Otherwise the customer could go back to the
     // Stripe tab and pay for an order that has already been cancelled.
-    if (owned.stripe_checkout_session_id) {
-      const session = await expireCheckoutSession(owned.stripe_checkout_session_id);
-      if (session && (session.payment_status === 'paid' || session.payment_status === 'no_payment_required')) {
-        completeStripePaymentOutcome(await applyPaidCheckoutSession(session));
-        return res.status(409).json({ error: 'This order was already paid, so it was not cancelled.' });
-      }
+    if ((await closeUnpaidCheckout(owned, 'Stripe checkout was cancelled.')) === 'paid') {
+      return res.status(409).json({ error: 'This order was already paid, so it was not cancelled.' });
     }
-    const notificationId = await cancelUnpaidStripeOrder(orderId, 'Stripe checkout was cancelled.');
-    if (notificationId) void dispatchNotification(notificationId);
     return res.status(204).end();
   } catch (error) {
     if (error instanceof OrderValidationError || error instanceof StripeCheckoutMismatchError) return res.status(400).json({ error: error.message });
@@ -514,32 +528,105 @@ router.post('/orders/:id/cancel-unpaid', auth, async (req, res, next) => {
   }
 });
 
-// A customer can change their mind until the restaurant accepts the order. A card payment
-// is refunded in full and a redeemed coupon or loyalty reward is returned.
+// Sends the customer back to the Stripe page of an unpaid order, for example after they left
+// it with the browser's Back button. A checkout that was paid or expired meanwhile is settled.
+router.post('/orders/:id/checkout', auth, async (req, res, next) => {
+  try {
+    const orderId = z.uuid().parse(req.params.id);
+    const owned = (
+      await pool.query<{ id: string; stripe_checkout_session_id: string | null }>(
+        `SELECT id, stripe_checkout_session_id FROM orders
+         WHERE id=$1 AND user_id=$2 AND payment_method='STRIPE' AND payment_status='UNPAID' AND status='PENDING'`,
+        [orderId, req.userId],
+      )
+    ).rows[0];
+    if (!owned) return res.status(409).json({ error: 'This order is no longer waiting for a card payment.' });
+    // The Stripe page is created just after the order; a click in between must not cancel it.
+    if (!owned.stripe_checkout_session_id) return res.status(409).json({ error: 'Your card checkout is still being prepared. Try again in a moment.' });
+    const stripe = getStripe();
+    if (!stripe) throw new StripeConfigError();
+    const session = await stripe.checkout.sessions.retrieve(owned.stripe_checkout_session_id);
+    if (session.payment_status === 'paid' || session.payment_status === 'no_payment_required') {
+      completeStripePaymentOutcome(await applyPaidCheckoutSession(session));
+      return res.json({ paid: true });
+    }
+    if (session.status === 'open' && session.url) return res.json({ checkoutUrl: session.url });
+    const notificationId = await cancelUnpaidStripeOrder(owned.id, 'Stripe checkout expired before payment was completed.', owned.stripe_checkout_session_id);
+    if (notificationId) void dispatchNotification(notificationId);
+    return res.status(409).json({ error: 'This card checkout expired, so the order was cancelled. You were not charged.' });
+  } catch (error) {
+    if (error instanceof StripeConfigError) return res.status(503).json({ error: error.message });
+    if (error instanceof OrderValidationError || error instanceof StripeCheckoutMismatchError) return res.status(400).json({ error: error.message });
+    next(error);
+  }
+});
+
+type CustomerOrderRow = {
+  id: string;
+  status: string;
+  payment_method: string;
+  payment_status: string;
+  total_cents: number;
+  rider_user_id: string | null;
+  cancellation_request_status: string | null;
+  stripe_checkout_session_id: string | null;
+};
+
+const customerOrderRowColumns = `id, status, payment_method, payment_status, total_cents, rider_user_id,
+  cancellation_request_status, stripe_checkout_session_id`;
+
+function policyOrder(row: CustomerOrderRow) {
+  return {
+    status: row.status,
+    paymentMethod: row.payment_method,
+    paymentStatus: row.payment_status,
+    totalCents: row.total_cents,
+    riderUserId: row.rider_user_id,
+    cancellationRequestStatus: row.cancellation_request_status,
+  };
+}
+
+// Free cancellation until the restaurant accepts (see cancellationPolicy.ts). A card payment
+// is refunded in full, an unpaid checkout is closed, and a redeemed coupon or loyalty reward
+// is returned. After acceptance the customer asks the restaurant instead.
 router.post('/orders/:id/cancel', auth, async (req, res, next) => {
   try {
     const orderId = z.uuid().parse(req.params.id);
     const { reason } = customerOrderCancellationSchema.parse(req.body ?? {});
     const note = reason ? `Cancelled by the customer: ${reason}` : 'Cancelled by the customer before the restaurant accepted it.';
+    const unpaid = (
+      await pool.query<CustomerOrderRow>(
+        `SELECT ${customerOrderRowColumns} FROM orders
+         WHERE id=$1 AND user_id=$2 AND payment_method='STRIPE' AND payment_status='UNPAID' AND status='PENDING'`,
+        [orderId, req.userId],
+      )
+    ).rows[0];
+    if (unpaid) {
+      const outcome = await closeUnpaidCheckout(unpaid, reason ? `You cancelled the card checkout: ${reason}` : 'You cancelled the card checkout.');
+      if (outcome === 'paid') {
+        return res.status(409).json({ error: 'Your card payment had already gone through, so the order was kept. It is with the restaurant now.' });
+      }
+      if (outcome === 'unchanged') return res.status(409).json({ error: 'This order changed while it was being cancelled. Refresh to see its latest status.' });
+      return res.json({ order: { id: unpaid.id, status: 'CANCELLED', paymentStatus: 'UNPAID' } });
+    }
     const cancelled = await tx(async (client) => {
       const current = (
-        await client.query<{ id: string; status: string; payment_method: string; payment_status: string; total_cents: number }>(
-          `SELECT id, status, payment_method, payment_status, total_cents FROM orders
-           WHERE id=$1 AND user_id=$2 FOR UPDATE`,
+        await client.query<CustomerOrderRow>(
+          `SELECT ${customerOrderRowColumns} FROM orders WHERE id=$1 AND user_id=$2 FOR UPDATE`,
           [orderId, req.userId],
         )
       ).rows[0];
       if (!current) return undefined;
-      if (current.status !== 'PENDING') {
-        throw new OrderValidationError(current.status === 'CANCELLED'
-          ? 'This order is already cancelled.'
-          : 'The restaurant has already accepted this order, so it can no longer be cancelled here. Contact support if you need help.');
-      }
-      if (current.payment_status === 'UNPAID') throw new OrderValidationError('This order is still waiting for card payment. Leave the Stripe page to cancel it.');
+      const policyError = current.payment_status === 'UNPAID'
+        ? 'This order is still waiting for card payment. Try again in a moment.'
+        : customerCancellationError(policyOrder(current), 'CANCEL');
+      if (policyError) throw new OrderValidationError(policyError);
       const refundsPayment = isRefundableCardPayment(current);
+      // customer_cancelled_at counts toward the cash-on-delivery limits for cash orders.
       const updated = (
         await client.query(
-          `UPDATE orders SET status='CANCELLED', payment_status=CASE WHEN $2 THEN 'REFUND_PENDING' ELSE payment_status END, updated_at=now()
+          `UPDATE orders SET status='CANCELLED', payment_status=CASE WHEN $2 THEN 'REFUND_PENDING' ELSE payment_status END,
+                  customer_cancelled_at=now(), updated_at=now()
            WHERE id=$1
            RETURNING id, status, payment_status AS "paymentStatus", updated_at AS "updatedAt"`,
           [current.id, refundsPayment],
@@ -556,6 +643,69 @@ router.post('/orders/:id/cancel', auth, async (req, res, next) => {
     return res.json({ order: cancelled.order });
   } catch (error) {
     if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
+    if (error instanceof StripeCheckoutMismatchError) return res.status(400).json({ error: error.message });
+    next(error);
+  }
+});
+
+// After the restaurant accepts, the customer asks it to cancel. The kitchen sees the request
+// on the order and approves (cancel and refund) or declines with a reason.
+router.post('/orders/:id/cancellation-request', auth, cancellationRequestUserLimit, async (req, res, next) => {
+  try {
+    const orderId = z.uuid().parse(req.params.id);
+    const { reason } = customerCancellationRequestSchema.parse(req.body ?? {});
+    const requested = await tx(async (client) => {
+      const current = (
+        await client.query<CustomerOrderRow>(
+          `SELECT ${customerOrderRowColumns} FROM orders WHERE id=$1 AND user_id=$2 FOR UPDATE`,
+          [orderId, req.userId],
+        )
+      ).rows[0];
+      if (!current) return undefined;
+      const policyError = customerCancellationError(policyOrder(current), 'REQUEST');
+      if (policyError) throw new OrderValidationError(policyError);
+      await client.query(
+        `UPDATE orders
+         SET cancellation_request_status='PENDING', cancellation_request_reason=$2, cancellation_requested_at=now(),
+             cancellation_responded_at=NULL, cancellation_response_note=NULL, updated_at=now()
+         WHERE id=$1`,
+        [current.id, reason],
+      );
+      await addOrderStatusEvent(client, current.id, current.status, req.userId!, reason, 'CANCELLATION_REQUESTED');
+      return current.id;
+    });
+    if (!requested) return res.status(404).json({ error: 'Order not found' });
+    return res.status(201).json({ cancellationRequest: { status: 'PENDING', reason } });
+  } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
+    next(error);
+  }
+});
+
+router.delete('/orders/:id/cancellation-request', auth, async (req, res, next) => {
+  try {
+    const orderId = z.uuid().parse(req.params.id);
+    const withdrawn = await tx(async (client) => {
+      const current = (
+        await client.query<CustomerOrderRow>(
+          `SELECT ${customerOrderRowColumns} FROM orders WHERE id=$1 AND user_id=$2 FOR UPDATE`,
+          [orderId, req.userId],
+        )
+      ).rows[0];
+      if (!current) return undefined;
+      const policyError = customerCancellationError(policyOrder(current), 'WITHDRAW_REQUEST');
+      if (policyError) throw new OrderValidationError(policyError);
+      await client.query(
+        `UPDATE orders SET cancellation_request_status='WITHDRAWN', cancellation_responded_at=now(), updated_at=now() WHERE id=$1`,
+        [current.id],
+      );
+      await addOrderStatusEvent(client, current.id, current.status, req.userId!, 'The customer withdrew the cancellation request.', 'CANCELLATION_WITHDRAWN');
+      return current.id;
+    });
+    if (!withdrawn) return res.status(404).json({ error: 'Order not found' });
+    return res.status(204).end();
+  } catch (error) {
+    if (error instanceof OrderValidationError) return res.status(409).json({ error: error.message });
     next(error);
   }
 });
@@ -567,6 +717,11 @@ router.post('/orders', auth, async (req, res, next) => {
     if (body.paymentMethod === 'STRIPE' && !isStripeConfigured()) {
       return res.status(503).json({ error: 'Stripe checkout is not configured on the server.' });
     }
+    // A checkout the customer left with the Back button would otherwise stay payable, and keep
+    // the coupon or loyalty reward this order may want to use.
+    await closeOpenCheckoutsForCustomer(req.userId!).catch((error) => {
+      console.error(JSON.stringify({ level: 'error', event: 'close_open_checkouts_failed', userId: req.userId, error: error instanceof Error ? error.message : 'Unknown error' }));
+    });
     await ensureDeliveryAddressCoordinates(body.addressId, req.userId!);
     const requestedRestaurant = await ensureRestaurantCoordinates(body.items[0].menuItemId);
     const order = await tx(async (client) => {
@@ -576,7 +731,18 @@ router.post('/orders', auth, async (req, res, next) => {
       let minimumOrderCents = 0;
       let restaurantCoordinates: Coordinates | undefined;
       let deliveryRadiusKm = 0;
-      const customer = (await client.query<{ email: string }>('SELECT email FROM users WHERE id=$1', [req.userId])).rows[0];
+      const customer = (
+        await client.query<{ email: string }>(
+          // Locking the account row makes a customer's cash orders take turns, so two placed at
+          // the same moment cannot both slip under the cash-on-delivery limits.
+          `SELECT email FROM users WHERE id=$1${body.paymentMethod === 'CASH' ? ' FOR UPDATE' : ''}`,
+          [req.userId],
+        )
+      ).rows[0];
+      if (body.paymentMethod === 'CASH') {
+        const cash = await loadCashOrderStanding(req.userId!, client);
+        if (!cash.available) throw new OrderValidationError(cash.reason || 'Cash on delivery is not available right now. Pay by card instead.');
+      }
       const address = (
         await client.query(
           `SELECT label, recipient_name AS "recipientName", phone, line1, line2, city, state, postal_code AS "postalCode", country,
@@ -758,21 +924,24 @@ router.post('/orders', auth, async (req, res, next) => {
         needsCheckout: paymentStatus === 'UNPAID',
       };
     });
-    if (order.needsCheckout) {
+    const { notificationId: placedNotificationId, customerEmail, itemSummary, needsCheckout, restaurantName, ...publicOrder } = order;
+    if (needsCheckout) {
       try {
         const session = await createOrderCheckoutSession({
           orderId: order.id,
           userId: req.userId!,
-          email: order.customerEmail || '',
-          restaurantName: order.restaurantName,
+          email: customerEmail || '',
+          restaurantName,
           totalCents: order.totalCents,
-          itemSummary: order.itemSummary,
+          itemSummary,
+          // Stripe returns the customer to the origin they are signed in on.
+          returnOrigin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
         });
         await pool.query(
           'UPDATE orders SET stripe_checkout_session_id=$2, updated_at=now() WHERE id=$1',
           [order.id, session.sessionId],
         );
-        return res.status(201).json({ order, checkoutUrl: session.url });
+        return res.status(201).json({ order: { ...publicOrder, restaurantName }, checkoutUrl: session.url });
       } catch (error) {
         const notificationId = await cancelUnpaidStripeOrder(order.id, 'Stripe checkout could not be started.');
         if (notificationId) void dispatchNotification(notificationId);
@@ -781,8 +950,8 @@ router.post('/orders', auth, async (req, res, next) => {
         return res.status(502).json({ error: 'Unable to start Stripe checkout. Please try again.' });
       }
     }
-    if (order.notificationId) void dispatchNotification(order.notificationId);
-    return res.status(201).json({ order });
+    if (placedNotificationId) void dispatchNotification(placedNotificationId);
+    return res.status(201).json({ order: { ...publicOrder, restaurantName } });
   } catch (error) {
     if (error instanceof EmailNotVerifiedError) return res.status(403).json({ error: error.message });
     if (sendGeocodeError(error, res)) return;

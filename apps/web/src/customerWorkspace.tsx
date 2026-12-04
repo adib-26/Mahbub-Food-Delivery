@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
-import { AddressesPanel, clearSavedCart, FavoritesPanel, LoyaltyPanel, OrdersPanel, PaymentsPanel, RestaurantMenuPanel, ReviewsPanel } from './account';
+import { AddressesPanel, clearSavedCart, FavoritesPanel, LoyaltyPanel, OrdersPanel, PaymentsPanel, RestaurantMenuPanel, resumeCardCheckout, ReviewsPanel } from './account';
 import { NotificationsPanel } from './notifications';
 import { CustomerSupportPanel } from './support';
 import { type CustomerUser, Brand } from './shared';
@@ -36,6 +36,10 @@ export function CustomerDashboard({
   const [tab, setTab] = useState<CustomerTab>('overview');
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [checkoutNotice, setCheckoutNotice] = useState<{ tone: 'success' | 'info' | 'error'; message: string } | null>(null);
+  // The order a support request starts from when the customer chose "Get help" on it.
+  const [supportOrderId, setSupportOrderId] = useState<string | null>(null);
+  // Bumped to reload the order list, for example once a Stripe payment is confirmed.
+  const [ordersVersion, setOrdersVersion] = useState(0);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -56,6 +60,7 @@ export function CustomerDashboard({
           setCheckoutNotice({ tone: 'info', message: 'Checking your payment. Your order appears below once Stripe confirms it.' });
           return;
         }
+        setCheckoutNotice({ tone: 'info', message: 'Checking your payment with Stripe…' });
         try {
           const response = await api<{ order?: { paymentStatus?: string; status?: string } }>('/orders/stripe/sync', { method: 'POST', body: JSON.stringify({ sessionId }) });
           const paymentStatus = response.order?.paymentStatus;
@@ -75,6 +80,8 @@ export function CustomerDashboard({
           clearSavedCart(cartOwner);
           setCheckoutNotice({ tone: 'info', message: 'We could not confirm your payment yet. Your order updates below once Stripe confirms it.' });
         }
+        // The order list opened before the payment was confirmed; load it again.
+        setOrdersVersion((version) => version + 1);
         return;
       }
       if (checkout === 'cancelled') {
@@ -141,7 +148,11 @@ export function CustomerDashboard({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  // Opening Support from the menu starts a general request, not one about an earlier order.
+                  if (item.id === 'support') setSupportOrderId(null);
+                  setTab(item.id);
+                }}
                 aria-current={tab === item.id ? 'page' : undefined}
                 className={`mb-1 block shrink-0 whitespace-nowrap rounded-xl px-4 py-3 text-left transition max-md:py-2.5 md:w-full ${
                   tab === item.id ? 'bg-brand font-semibold text-white' : 'hover:bg-sage'
@@ -166,8 +177,8 @@ export function CustomerDashboard({
           {tab === 'overview' && <Overview user={user} onOpen={setTab} />}
           {tab === 'restaurants' && <RestaurantMenuPanel userKey={user.id || user.email} onOpenAddresses={() => setTab('addresses')} />}
           {tab === 'addresses' && <AddressesPanel />}
-          {tab === 'orders' && <OrdersPanel onOrderDelivered={onUserRefresh} />}
-          {tab === 'support' && <CustomerSupportPanel />}
+          {tab === 'orders' && <OrdersPanel key={ordersVersion} onOrderDelivered={onUserRefresh} onGetHelp={(orderId) => { setSupportOrderId(orderId); setTab('support'); }} />}
+          {tab === 'support' && <CustomerSupportPanel key={supportOrderId || 'general'} initialOrderId={supportOrderId || undefined} />}
           {tab === 'notifications' && <NotificationsPanel onUnreadCountChange={setUnreadNotifications} />}
           {tab === 'favorites' && <FavoritesPanel />}
           {tab === 'payments' && <PaymentsPanel />}
@@ -204,14 +215,41 @@ function VerificationBanner({ email }: { email: string }) {
 }
 
 
-function Overview({ user, onOpen }: { user: CustomerUser; onOpen: (tab: CustomerTab) => void }) {
-  const [activeOrders, setActiveOrders] = useState<Array<{ id: string; status: string; restaurantName: string | null; riderName?: string | null }> | null>(null);
+type OverviewOrder = { id: string; status: string; paymentStatus?: string; restaurantName: string | null; riderName?: string | null };
 
-  useEffect(() => {
-    api<{ orders: Array<{ id: string; status: string; restaurantName: string | null; riderName?: string | null }> }>('/orders')
+function Overview({ user, onOpen }: { user: CustomerUser; onOpen: (tab: CustomerTab) => void }) {
+  const [activeOrders, setActiveOrders] = useState<OverviewOrder[] | null>(null);
+  const [payingId, setPayingId] = useState<string | null>(null);
+  const [paymentError, setPaymentError] = useState('');
+
+  const loadActiveOrders = () =>
+    api<{ orders: OverviewOrder[] }>('/orders')
       .then((response) => setActiveOrders(response.orders.filter((order) => ['PENDING', 'CONFIRMED', 'PREPARING', 'READY', 'PICKED_UP'].includes(order.status))))
       .catch(() => setActiveOrders([]));
+
+  useEffect(() => {
+    void loadActiveOrders();
+    // Back from Stripe without paying can restore this page as it was; show the current orders.
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      setPayingId(null);
+      void loadActiveOrders();
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
   }, []);
+
+  async function finishPayment(orderId: string) {
+    setPayingId(orderId);
+    setPaymentError('');
+    try {
+      if ((await resumeCardCheckout(orderId)) === 'redirecting') return;
+    } catch (requestError) {
+      setPaymentError(requestError instanceof Error ? requestError.message : 'Unable to open the payment page. Try again from Orders.');
+    }
+    setPayingId(null);
+    void loadActiveOrders();
+  }
 
   const statusLabel: Record<string, string> = {
     PENDING: 'Waiting for the restaurant',
@@ -226,16 +264,24 @@ function Overview({ user, onOpen }: { user: CustomerUser; onOpen: (tab: Customer
       {activeOrders && activeOrders.length > 0 && (
         <section className="rounded-2xl bg-ink p-5 text-white sm:p-6" aria-label="Orders in progress">
           <p className="text-xs font-bold uppercase tracking-[.16em] text-emerald-200">In progress</p>
+          {paymentError && <p className="mt-3 rounded-lg bg-red-500/20 p-3 text-sm font-semibold text-red-100" role="alert">{paymentError}</p>}
           <div className="mt-3 space-y-3">
-            {activeOrders.slice(0, 3).map((order) => (
-              <div key={order.id} className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p className="font-black">{order.restaurantName || 'Your order'}</p>
-                  <p className="text-sm text-slate-300">{order.status === 'PICKED_UP' && order.riderName ? `${order.riderName} is on the way` : statusLabel[order.status] || order.status}</p>
+            {activeOrders.slice(0, 3).map((order) => {
+              const awaitingPayment = order.status === 'PENDING' && order.paymentStatus === 'UNPAID';
+              return (
+                <div key={order.id} className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="font-black">{order.restaurantName || 'Your order'}</p>
+                    <p className="text-sm text-slate-300">{awaitingPayment ? 'Waiting for your card payment' : order.status === 'PICKED_UP' && order.riderName ? `${order.riderName} is on the way` : statusLabel[order.status] || order.status}</p>
+                  </div>
+                  {awaitingPayment ? (
+                    <button type="button" className="rounded-xl bg-emerald-400 px-4 py-2 text-sm font-bold text-ink hover:bg-emerald-300 disabled:opacity-60" disabled={payingId === order.id} onClick={() => void finishPayment(order.id)}>{payingId === order.id ? 'Opening Stripe…' : 'Finish payment'}</button>
+                  ) : (
+                    <button type="button" className="rounded-xl bg-emerald-400 px-4 py-2 text-sm font-bold text-ink hover:bg-emerald-300" onClick={() => onOpen('orders')}>Track order</button>
+                  )}
                 </div>
-                <button type="button" className="rounded-xl bg-emerald-400 px-4 py-2 text-sm font-bold text-ink hover:bg-emerald-300" onClick={() => onOpen('orders')}>Track order</button>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}

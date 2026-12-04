@@ -20,12 +20,16 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Restaurant browser with search (name, cuisine, or city), cuisine tags, business hours, an "open now" check against the published hours, menu-first ordering, guided option selection (single choices are radio buttons), and a calculated cart
 - The cart is saved per account in the browser, so it survives switching tabs, adding an address, a cancelled Stripe checkout, and page reloads. A restored cart is re-priced from the live menu, and items or options that are gone are removed
 - Server-authoritative checkout: clients submit menu item IDs, a delivery address, and an optional coupon; prices, item discounts, coupon discounts, selection rules, and minimum orders are recalculated on the API
-- Live order tracking: active orders refresh every 15 seconds and show a progress bar, line items with options, totals, the restaurant's phone number, and a status timeline. A customer can cancel an order until the restaurant accepts it; a card payment is refunded in full
+- Live order tracking: active orders refresh every 15 seconds and show a progress bar, line items with options, totals, the restaurant's phone number, and a status timeline
+- A written [cancellation policy](#cancellation-policy) that the API enforces and the app shows at checkout and on every active order: free cancellation until the restaurant accepts, then a cancellation request the restaurant approves or declines. Cancelling opens a dialog with the refund outcome and a reason instead of a browser prompt, and **Get help** opens a support request for that order
 - Order history with line items, coupon savings, delivery address, rider name, and a status timeline
 - Notification center with unread tracking, order lifecycle alerts, channel preferences, email delivery, push permission, and live polling
 - Card payments use Stripe Checkout; Mahbub never collects or stores card details or payment tokens
 - Checkout supports cash on delivery or Stripe Checkout. Card details are entered on Stripe’s hosted page; unpaid Stripe orders stay hidden from the kitchen until payment succeeds
 - Paid card orders are refunded in full automatically when the restaurant rejects them or does not answer in time. A payment that completes after its order was cancelled is refunded too, and leaving Stripe through the cancel link closes the checkout page so it can no longer be paid
+- Leaving Stripe keeps you signed in, whether through Stripe's cancel link or the browser's Back button: Stripe returns you to the web origin you started from, and the session cookie is first-party in development. An unpaid card order offers **Finish payment** (back to the same Stripe page) and **Cancel order**. A customer has at most one open card checkout: placing another order closes the previous one, so it cannot be paid later and its coupon or loyalty reward can be used again
+- When the API cannot be reached on a page load, the app shows a retry screen and restores the session once the API is back, instead of asking you to sign in again
+- Cash-on-delivery limits: once a customer has cancelled 3 cash orders within 7 days (including orders the restaurant cancels at their request), they pay by card until fewer than 3 of those cancellations fall within the last 7 days, and at most 3 cash orders can be in progress at once. Checkout shows why cash is unavailable and when it returns, and the cancel dialog warns before the cancellation that would pause it. The numbers are configurable
 - Cancelled orders (rejected, expired, or abandoned at Stripe) return any RM2 loyalty reward that was redeemed on them
 - Delivered orders support separate, one-time reviews for the restaurant and the rider, available from order history, restaurant menus, and delivery notifications; restaurant pages show anonymized customer feedback and rating summaries
 - Loyalty balance and ledger (1 point per RM 1 on delivered orders), with a personal one-use RM2 coupon unlocked for every 60-point milestone
@@ -44,6 +48,7 @@ Customer, restaurant-owner, and rider foundation for a multi-vendor food-deliver
 - Kitchen order queue: accept or reject pending orders, then mark them preparing and ready for pickup. Each order shows the chosen options, the time left before it is cancelled automatically, the delivery contact, and the rider once one has it. Oldest active orders come first
 - New-order alerts: a chime, the pending count in the tab title, and a browser notification (after the owner turns alerts on)
 - Rejecting or cancelling asks for a reason, which the customer receives. An accepted order can still be cancelled (with a full card refund) until a rider takes it. Orders whose card payment was refunded cannot be accepted or cooked
+- Customer cancellation requests appear on the order with the customer's reason, a chime, and a browser notification. The kitchen agrees (the order is cancelled and a card payment refunded) or keeps the order with a reason the customer receives; the next kitchen step waits for that answer
 
 ### Rider
 
@@ -169,7 +174,7 @@ JWT_ACCESS_SECRET=replace-with-a-long-random-secret
 JWT_REFRESH_SECRET=replace-with-another-long-random-secret
 APP_URL=http://localhost:5173
 API_URL=http://localhost:4000
-VITE_API_URL=http://localhost:4000/api
+VITE_API_URL=
 CSP_API_ORIGIN=http://localhost:4000
 AUTH_COOKIE_SECURE=
 AUTH_COOKIE_SAME_SITE=strict
@@ -187,6 +192,9 @@ SMTP_USER=
 SMTP_PASSWORD=
 SMTP_FROM=no-reply@mahbub-food.local
 PENDING_ORDER_EXPIRY_HOURS=2
+CASH_CANCELLATION_LIMIT=3
+CASH_CANCELLATION_WINDOW_DAYS=7
+CASH_ACTIVE_ORDER_LIMIT=3
 VONAGE_API_KEY=your-vonage-api-key
 VONAGE_API_SECRET=your-vonage-api-secret
 VONAGE_SIGNATURE_SECRET=your-vonage-signature-secret
@@ -207,6 +215,8 @@ GOOGLE_GEOCODING_API_KEY=your-server-geocoding-key
 Notes:
 
 - **Sessions.** Sign-in sets the refresh token as an `HttpOnly`, `SameSite=Strict` cookie scoped to `/api/auth`, and returns only the 15-minute access token, which the web app keeps in memory. On a reload or when the access token expires, the app calls `POST /api/auth/refresh`; the browser sends the cookie and the API rotates it. Open tabs take turns renewing (Web Locks), so they never invalidate each other's cookie. The cookie is `Secure` when `NODE_ENV=production`; override with `AUTH_COOKIE_SECURE`. Host the web app and API on the same site (for example `app.example.com` and `api.example.com`); if they must live on unrelated domains, set `AUTH_COOKIE_SAME_SITE=none` (HTTPS only) and expect browsers that block third-party cookies to sign users out.
+- **Development API proxy.** Leave `VITE_API_URL` empty for `npm run dev`: the app calls `/api` on its own origin and Vite forwards it to `API_URL`. The refresh cookie is then first-party whether you open `http://localhost:5173`, `http://127.0.0.1:5173`, or a LAN address. With an absolute `VITE_API_URL`, opening the app on `127.0.0.1` while the API is on `localhost` makes them different sites, so the browser drops the `SameSite=Strict` cookie and every full page load (including the return from Stripe) asks you to sign in. `APP_URL` entries on `localhost` also trust the same port on `127.0.0.1`, and the other way round; add a LAN origin to `APP_URL` before opening the app from a phone.
+- **Caching.** Every `/api` response is sent with `Cache-Control: no-store`, so neither the browser nor a proxy keeps a copy of orders, addresses, or account details. Images under `/files` keep their own rules: public images are cached for a year, private files are `private, no-store`.
 - **Images.** Logos, banners, menu photos, rider documents, and delivery proofs are stored as files, not in the database. Uploaded images are re-encoded before storage, which removes EXIF, GPS, XMP, IPTC, and other embedded metadata while preserving EXIF orientation in the pixels. `npm run db:migrate` does the same for files already in storage that still contain that metadata, and leaves clean files unchanged. Rows hold a reference such as `upload:public/<uuid>.png`, and API responses turn it into a URL under `${API_URL}/files/...`, so `API_URL` must be the address browsers use to reach the API. Restaurant and menu images are public and cached for a year. Rider documents and delivery proofs are private: they are only reachable through signed links that expire after about an hour and are issued only to users allowed to see them. Replacing or deleting an image deletes its file.
 - **Storage drivers.** `STORAGE_DRIVER=local` (the default) writes to `STORAGE_LOCAL_DIR`, which is `apps/api/uploads` for `npm run dev` and the `api_uploads` volume in Docker Compose. For several API instances or hosts with temporary disks, use `STORAGE_DRIVER=s3` with `STORAGE_S3_BUCKET` and `STORAGE_S3_REGION` (plus `STORAGE_S3_ENDPOINT` and `STORAGE_S3_FORCE_PATH_STYLE=true` for MinIO or other S3-compatible services). Credentials come from the standard AWS variables or an IAM role, and the bucket can stay private because the API streams images to browsers. To serve public images straight from a CDN or public bucket, set `STORAGE_PUBLIC_BASE_URL` to the URL that maps to the bucket (including `STORAGE_S3_PREFIX`); private files still go through signed API links. The API refuses to start when the storage configuration is unusable.
 - **Older data.** `npm run db:migrate` moves images that earlier versions saved inline in the database into the configured storage, and re-encodes stored files that still contain EXIF, GPS, XMP, or IPTC. It is safe to re-run. A value that is not a valid PNG, JPEG, or WebP image is left in place and logged.
@@ -214,6 +224,7 @@ Notes:
 - The web Vite config reads the root `.env`, so add `VITE_GOOGLE_MAPS_API_KEY` and `VITE_GOOGLE_MAPS_MAP_ID` there for local development (or export them before starting Vite). Vite does not load arbitrary TOML files automatically.
 - For the **API container**, `docker-compose.yml` overrides `SMTP_HOST=mailpit` and `DATABASE_URL=…@db:5432…` so those services resolve on the Compose network.
 - Pending orders that have not been accepted within `PENDING_ORDER_EXPIRY_HOURS` (2 by default) are automatically cancelled; card orders count from the moment they were paid. The API checks at startup, every 15 minutes, and when customer or restaurant order lists are loaded (at most every 30 seconds per API instance).
+- Cash on delivery is paused for a customer who has cancelled `CASH_CANCELLATION_LIMIT` (3) cash orders within `CASH_CANCELLATION_WINDOW_DAYS` (7), until fewer than that many cancellations fall within the window. Counted are the customer cancelling an order and the restaurant agreeing to their cancellation request; rejections and cancellations by the restaurant and automatic expiry are not. `CASH_ACTIVE_ORDER_LIMIT` (3) caps the cash orders a customer can have in progress at once. Card payment stays available, and `0` switches a limit off. `npm run db:migrate` records earlier customer cancellations from the order timeline, so the pause applies to recent ones straight away.
 - The customer **Account → Addresses** panel draws the map with `VITE_GOOGLE_MAPS_API_KEY` (Maps JavaScript API, Map ID `344249d71a3e2b5d34632aae`). Place search, reverse lookup, restaurant location geocoding, and geocoding old saved addresses for radius checks go through the API using `GOOGLE_GEOCODING_API_KEY`, so the Geocoding key stays off the browser. Restrict the map key to HTTP referrers and the geocoding key to the Geocoding API.
 - To enable WhatsApp alerts, set `VONAGE_API_KEY` and `VONAGE_API_SECRET` in `.env`. Messages go through the [Vonage Messages API sandbox](https://dashboard.nexmo.com/messages/sandbox) (`VONAGE_MESSAGES_API_URL` and `VONAGE_WHATSAPP_FROM=14157386102` by default). Allow-list your personal WhatsApp number on that sandbox page, then save the same number in **Account → Notifications** and turn on WhatsApp. Malaysian numbers without a country code use `VONAGE_DEFAULT_COUNTRY_CODE=60`. Sandbox text messages only work inside the 24-hour customer-care window after you message the sandbox number. If you configure inbound or status callbacks, also set `VONAGE_SIGNATURE_SECRET` from Vonage's API settings; unsigned callbacks, invalid JWTs, and bodies that do not match the signed `payload_hash` are rejected. Mailpit is still only for email.
 - To enable Stripe Checkout, set `STRIPE_SECRET_KEY` and `STRIPE_PUBLISHABLE_KEY` in local `.env` only. The secret key never goes to the browser. Choosing **Pay with Stripe** creates an unpaid order, then redirects to Stripe’s hosted page. After payment, the success URL calls `POST /api/orders/stripe/sync`, and `POST /api/webhooks/stripe` is the source of truth when a webhook secret is configured (`stripe listen --forward-to localhost:4000/api/webhooks/stripe`). Payment confirmation matches the stored Checkout Session ID, configured currency, and order total. `charge.refunded` records a full or partial refund, including one issued in the Stripe Dashboard, and `charge.dispute.*` records the dispute for the restaurant and for authority staff. Unpaid Stripe orders are hidden from the kitchen. Use `STRIPE_CURRENCY=myr` unless your Stripe account needs another test currency.
@@ -273,8 +284,12 @@ GET    /api/orders
 GET    /api/orders/:id
 POST   /api/orders
 POST   /api/orders/:id/cancel
+POST   /api/orders/:id/cancellation-request
+DELETE /api/orders/:id/cancellation-request
 POST   /api/orders/stripe/sync
 POST   /api/orders/:id/cancel-unpaid
+POST   /api/orders/:id/checkout
+GET    /api/checkout/options
 GET    /api/billing/config
 POST   /api/webhooks/stripe
 GET    /api/coupons?restaurantId=
@@ -309,9 +324,24 @@ GET  /api/coupons?restaurantId=
 POST /api/orders
 ```
 
-`GET /api/restaurants` accepts an optional `q` that matches the restaurant name, city, or a cuisine tag, and each restaurant carries `isOpenNow` (its published hours, in Malaysia time). `POST /api/orders/:id/cancel` cancels the customer's own order while it is still `PENDING`; a paid card order is refunded in full and a redeemed coupon or loyalty reward is returned.
+`GET /api/restaurants` accepts an optional `q` that matches the restaurant name, city, or a cuisine tag, and each restaurant carries `isOpenNow` (its published hours, in Malaysia time).
 
-`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, an optional `couponCode`, and `paymentMethod` (`CASH` or `STRIPE`). Checkout verifies the saved address is within the restaurant's geocoded delivery radius; missing address or restaurant coordinates are geocoded and saved on demand. Stripe orders create a Checkout Session and return `checkoutUrl`; the kitchen only sees the order after Stripe reports payment. Cash orders need no saved card. The API does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide, restaurant-specific, or a customer-owned RM2 loyalty reward. Each loyalty reward is unlocked at a 60-point milestone, works at any restaurant, and is redeemed only once.
+`POST /api/orders` accepts menu item IDs, quantities, selected variation/add-on IDs, a saved `addressId`, an optional `couponCode`, and `paymentMethod` (`CASH` or `STRIPE`). Checkout verifies the saved address is within the restaurant's geocoded delivery radius; missing address or restaurant coordinates are geocoded and saved on demand. Stripe orders create a Checkout Session and return `checkoutUrl`; the kitchen only sees the order after Stripe reports payment. Stripe sends the customer back to the `Origin` that placed the order when it is one of the trusted `APP_URL` origins, otherwise to the first `APP_URL`. Placing an order first closes the customer's other unpaid card checkouts. `POST /api/orders/:id/checkout` returns the open Stripe page of an unpaid order (`checkoutUrl`), or `{ "paid": true }` when the payment already went through. Cash orders need no saved card. The API does **not** accept a customer-supplied total or unit price. Coupons may be platform-wide, restaurant-specific, or a customer-owned RM2 loyalty reward. Each loyalty reward is unlocked at a 60-point milestone, works at any restaurant, and is redeemed only once.
+
+### Cancellation policy
+
+The API applies the policy in `apps/api/src/cancellationPolicy.ts`, and every customer order in `GET /api/orders` and `GET /api/orders/:id` carries its result as `cancellation: { action, refund, message }`, so the app shows exactly the rule the API enforces. There is never a cancellation fee.
+
+| Order stage                                 | What the customer can do                                                                                                  | Money                                     |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| Waiting for card payment                    | Cancel at any time (`POST /api/orders/:id/cancel`)                                                                        | Not charged; the Stripe page is closed    |
+| Waiting for the restaurant (`PENDING`)      | Cancel at any time, with an optional reason                                                                               | A card payment is refunded in full        |
+| Accepted, preparing, or ready, no rider yet | Ask the restaurant (`POST /api/orders/:id/cancellation-request` with a `reason`); withdraw with `DELETE` until it answers | Refunded in full if the restaurant agrees |
+| With the rider, delivered, or cancelled     | Nothing; **Get help** opens a support request for the order                                                               | Handled by support                        |
+
+One request per order: after a restaurant declines, the customer cannot ask again. The restaurant answers with `APPROVE_CANCELLATION` or `DECLINE_CANCELLATION` (with a `note` the customer receives) on `PATCH /api/owner/orders/:id`, and cannot mark the order preparing or ready until it does. A rider pickup closes a request the restaurant did not answer. The restaurant can still reject or cancel orders itself, and orders it does not accept in time are cancelled automatically; every cancellation refunds a card payment in full and returns a redeemed coupon or loyalty reward.
+
+Cash orders the customer cancels count toward the cash-on-delivery limits described in the notes above. `GET /api/checkout/options` returns `stripeEnabled` and `cashOnDelivery` (`available`, a customer-facing `reason`, `availableAgainAt`, `recentCancellations`, `activeOrders`, and the configured limits), and `POST /api/orders` refuses a cash order while `available` is false.
 
 ### Restaurant owner (bearer access token, `RESTAURANT` role)
 
@@ -336,7 +366,7 @@ PATCH  /api/owner/menu/items/:id/availability
 DELETE /api/owner/menu/items/:id
 ```
 
-`GET /api/owner/restaurants` returns restaurants already managed by the owner plus unassigned restaurants available to claim. `POST /api/owner/restaurant` creates another restaurant; profile, menu, and order endpoints accept an optional `?restaurantId=` so each workspace is scoped to the selected restaurant. `PATCH /api/owner/restaurant/status` sets `OPEN`, `BUSY`, or `CLOSED` on its own, and `PATCH /api/owner/menu/items/:id/availability` marks an item sold out without changing its options. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, `READY`, or `CANCEL` (for an accepted order no rider has taken yet; a `note` with the reason is required). The order list returns active orders first, oldest first, then up to 200 orders in total, with each line's chosen options, the `acceptBy` deadline for pending orders, and the rider name and pickup time. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are uploaded as PNG, JPEG, or WebP (checked by file signature), saved to file storage, and returned as URLs. When saving a profile or item, send back the image URL the API returned to keep the current image, a new data URL to replace it, or `null` to remove it. URLs pointing at another restaurant's or item's file are rejected.
+`GET /api/owner/restaurants` returns restaurants already managed by the owner plus unassigned restaurants available to claim. `POST /api/owner/restaurant` creates another restaurant; profile, menu, and order endpoints accept an optional `?restaurantId=` so each workspace is scoped to the selected restaurant. `PATCH /api/owner/restaurant/status` sets `OPEN`, `BUSY`, or `CLOSED` on its own, and `PATCH /api/owner/menu/items/:id/availability` marks an item sold out without changing its options. `PATCH /api/owner/orders/:id` accepts `ACCEPT`, `REJECT`, `PREPARE`, `READY`, or `CANCEL` (for an accepted order no rider has taken yet; a `note` with the reason is required), and `APPROVE_CANCELLATION` or `DECLINE_CANCELLATION` (a `note` is required) to answer a customer's cancellation request. The order list returns active orders first, oldest first, then up to 200 orders in total, with each line's chosen options, the `acceptBy` deadline for pending orders, the rider name and pickup time, and any `cancellationRequest`. The **Menu & pricing** workspace manages categories and items (including item-specific prices). Logo, banner, and item images are uploaded as PNG, JPEG, or WebP (checked by file signature), saved to file storage, and returned as URLs. When saving a profile or item, send back the image URL the API returned to keep the current image, a new data URL to replace it, or `null` to remove it. URLs pointing at another restaurant's or item's file are rejected.
 
 ### Rider (bearer access token, `RIDER` role)
 
@@ -427,7 +457,7 @@ Before deploying:
 - Place the web and API behind HTTPS, on the same site (for example `app.example.com` and `api.example.com`) so the `SameSite=Strict` refresh cookie is sent. Set `VITE_API_URL` to the browser-facing API base and `CSP_API_ORIGIN` to that API's origin (scheme, host, and port only — no `/api` path) before building the web image. Leave `AUTH_COOKIE_SECURE` unset (secure by default in production)
 - Set `API_URL` to the public HTTPS address of the API; image links are built from it
 - Configure Stripe Checkout (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and the webhook endpoint, and HTTPS success/cancel URLs). Do not collect raw card numbers in this service.
-- Configure `APP_URL` with every trusted web origin (comma-separated; the first one is used for links in emails and Stripe redirects), set `TRUST_PROXY=true` only behind a trusted proxy, and set `REDIS_URL` before running more than one API instance so rate limits are shared. Docker Compose sets `REDIS_URL=redis://redis:6379`.
+- Configure `APP_URL` with every trusted web origin (comma-separated; the first one is used for links in emails, and Stripe returns customers to the trusted origin they checked out from), set `TRUST_PROXY=true` only behind a trusted proxy, and set `REDIS_URL` before running more than one API instance so rate limits are shared. Docker Compose sets `REDIS_URL=redis://redis:6379`.
 - Monitor `/health` for liveness and `/ready` for database readiness. The API emits JSON request logs and shuts down gracefully on `SIGTERM`/`SIGINT`.
 - Use `STORAGE_DRIVER=s3` with a private bucket when running more than one API instance or on hosts with temporary disks; with `local`, back up the uploads volume alongside the database
 

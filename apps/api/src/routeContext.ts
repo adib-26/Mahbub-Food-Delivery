@@ -10,6 +10,8 @@ import {
 } from './analytics';
 import { auth, hashPassword, hashToken, issueTokens, randomToken, verifyPasswordOrPlaceholder, verifyRefreshToken } from './auth';
 import { isRestaurantWithinBusinessHours } from './businessHours';
+import { customerCancellationError, customerCancellationFor, hasOpenCancellationRequest } from './cancellationPolicy';
+import { cashOrderPolicy, cashOrderStanding } from './cashOrderPolicy';
 import {
   couponLimitError,
   EmailNotVerifiedError,
@@ -321,16 +323,23 @@ export const checkoutSchema = z.object({
   paymentMethod: paymentMethodSchema.default('CASH'),
 });
 export const restaurantOrderActionSchema = z.object({
-  action: z.enum(['ACCEPT', 'REJECT', 'PREPARE', 'READY', 'CANCEL']),
+  action: z.enum(['ACCEPT', 'REJECT', 'PREPARE', 'READY', 'CANCEL', 'APPROVE_CANCELLATION', 'DECLINE_CANCELLATION']),
   note: z.string().trim().max(300).optional(),
 }).superRefine((value, context) => {
   // The customer sees this reason, so an accepted order cannot be cancelled without one.
   if (value.action === 'CANCEL' && (value.note || '').length < 3) {
     context.addIssue({ code: 'custom', path: ['note'], message: 'Tell the customer why the order is cancelled' });
   }
+  if (value.action === 'DECLINE_CANCELLATION' && (value.note || '').length < 3) {
+    context.addIssue({ code: 'custom', path: ['note'], message: 'Tell the customer why the order cannot be cancelled' });
+  }
 });
 export const customerOrderCancellationSchema = z.object({
   reason: z.string().trim().max(300).optional(),
+});
+// The restaurant decides on a request, so it needs to know why the customer is asking.
+export const customerCancellationRequestSchema = z.object({
+  reason: z.string().trim().min(3, 'Tell the restaurant why you want to cancel').max(300),
 });
 export const riderReleaseSchema = z.object({
   reason: z.string().trim().min(3, 'Tell operations why you are releasing this delivery').max(300),
@@ -728,11 +737,42 @@ export async function activeRiderOrders(userId: string) {
   ).rows;
 }
 
-export async function addOrderStatusEvent(client: PoolClient, orderId: string, status: string, actorUserId?: string, note?: string) {
+export type OrderEventKind = 'CANCELLATION_REQUESTED' | 'CANCELLATION_WITHDRAWN' | 'CANCELLATION_DECLINED';
+
+/** `kind` marks a timeline entry that does not change the status, such as a cancellation request. */
+export async function addOrderStatusEvent(client: PoolClient, orderId: string, status: string, actorUserId?: string, note?: string, kind?: OrderEventKind) {
   await client.query(
-    'INSERT INTO order_status_events(order_id, status, actor_user_id, note) VALUES($1,$2,$3,$4)',
-    [orderId, status, actorUserId || null, note || null],
+    'INSERT INTO order_status_events(order_id, status, actor_user_id, note, kind) VALUES($1,$2,$3,$4,$5)',
+    [orderId, status, actorUserId || null, note || null, kind || null],
   );
+}
+
+// The customer's cancellation request on an order (alias `o`), or null when there is none.
+export const cancellationRequestJsonSql = `CASE WHEN o.cancellation_request_status IS NULL THEN NULL ELSE json_build_object(
+  'status', o.cancellation_request_status, 'reason', o.cancellation_request_reason,
+  'requestedAt', o.cancellation_requested_at, 'respondedAt', o.cancellation_responded_at,
+  'responseNote', o.cancellation_response_note) END`;
+
+/** Adds the customer cancellation policy result for an order row selected with camelCase aliases. */
+export function withCustomerCancellation<T extends {
+  status: string;
+  paymentMethod: string;
+  paymentStatus: string;
+  totalCents: number | string;
+  riderUserId?: string | null;
+  cancellationRequest?: { status?: string | null } | null;
+}>(order: T) {
+  return {
+    ...order,
+    cancellation: customerCancellationFor({
+      status: order.status,
+      paymentMethod: order.paymentMethod,
+      paymentStatus: order.paymentStatus,
+      totalCents: order.totalCents,
+      riderUserId: order.riderUserId,
+      cancellationRequestStatus: order.cancellationRequest?.status,
+    }),
+  };
 }
 
 // Some failures (for example an SMTP AggregateError when both IPv4 and IPv6 connections are
@@ -840,7 +880,7 @@ export function isPastAcceptanceWindow(order: { created_at: Date | string; paid_
   return Number.isFinite(startedAt) && now - startedAt >= pendingOrderExpiryHours * 60 * 60 * 1000;
 }
 
-export type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'ORDER_CANCELLED' | 'PROMOTION';
+export type NotificationType = 'ORDER_PLACED' | 'ORDER_ACCEPTED' | 'RIDER_ASSIGNED' | 'DELIVERED' | 'ORDER_CANCELLED' | 'CANCELLATION_DECLINED' | 'PROMOTION';
 export type NotificationCategory = 'ORDER_UPDATE' | 'PROMOTION' | 'OPERATIONAL';
 
 export const notificationCategoryFor: Record<NotificationType, NotificationCategory> = {
@@ -849,6 +889,7 @@ export const notificationCategoryFor: Record<NotificationType, NotificationCateg
   RIDER_ASSIGNED: 'ORDER_UPDATE',
   DELIVERED: 'ORDER_UPDATE',
   ORDER_CANCELLED: 'ORDER_UPDATE',
+  CANCELLATION_DECLINED: 'ORDER_UPDATE',
   PROMOTION: 'PROMOTION',
 };
 
@@ -1108,6 +1149,65 @@ export async function cancelUnpaidStripeOrder(orderId: string, note: string, ses
   });
 }
 
+/**
+ * Closes an unpaid card checkout: the Stripe page is expired first, so it cannot be paid
+ * after the order is cancelled. A checkout that turns out to be paid already is confirmed
+ * instead and reported as 'paid'.
+ */
+export async function closeUnpaidCheckout(order: { id: string; stripe_checkout_session_id: string | null }, note: string) {
+  if (order.stripe_checkout_session_id) {
+    const session = await expireCheckoutSession(order.stripe_checkout_session_id);
+    if (session && (session.payment_status === 'paid' || session.payment_status === 'no_payment_required')) {
+      completeStripePaymentOutcome(await applyPaidCheckoutSession(session));
+      return 'paid' as const;
+    }
+  }
+  const notificationId = await cancelUnpaidStripeOrder(order.id, note);
+  if (notificationId) void dispatchNotification(notificationId);
+  return notificationId ? ('cancelled' as const) : ('unchanged' as const);
+}
+
+/**
+ * A customer has at most one open card checkout. Placing an order closes the others, so a
+ * Stripe page left with the browser's Back button cannot be paid later, and the coupon or
+ * loyalty reward it reserved can be used on the new order.
+ */
+export async function closeOpenCheckoutsForCustomer(userId: string) {
+  // An order still waiting for its Stripe page (created a moment ago by another request) is left alone.
+  const open = await pool.query<{ id: string; stripe_checkout_session_id: string | null }>(
+    `SELECT id, stripe_checkout_session_id FROM orders
+     WHERE user_id=$1 AND payment_method='STRIPE' AND payment_status='UNPAID' AND status='PENDING'
+       AND (stripe_checkout_session_id IS NOT NULL OR created_at < now() - interval '2 minutes')`,
+    [userId],
+  );
+  for (const order of open.rows) {
+    await closeUnpaidCheckout(order, 'You started a new order, so this unpaid card checkout was closed. You were not charged.');
+  }
+}
+
+/**
+ * Whether the customer can pay cash on delivery right now (see cashOrderPolicy.ts). Pass the
+ * order transaction's client after locking the account row, so concurrent cash orders take turns.
+ */
+export async function loadCashOrderStanding(userId: string, client?: PoolClient) {
+  const policy = cashOrderPolicy();
+  const database = client || pool;
+  const counts = (
+    await database.query<{ cancellations: Array<Date | string> | null; active_orders: number }>(
+      `SELECT
+         (SELECT array_agg(customer_cancelled_at) FROM orders
+          WHERE user_id=$1 AND payment_method='CASH' AND customer_cancelled_at > now() - ($2::numeric * interval '1 day')) AS cancellations,
+         (SELECT COUNT(*)::int FROM orders
+          WHERE user_id=$1 AND payment_method='CASH' AND status IN ('PENDING','CONFIRMED','PREPARING','READY','PICKED_UP')) AS active_orders`,
+      [userId, policy.windowDays],
+    )
+  ).rows[0];
+  return cashOrderStanding(
+    { cancellations: (counts?.cancellations || []).map((at) => new Date(at)), activeOrders: Number(counts?.active_orders || 0) },
+    policy,
+  );
+}
+
 export function stripePaymentIntentId(value: unknown) {
   if (typeof value === 'string' && value) return value;
   if (value && typeof value === 'object' && 'id' in value && typeof value.id === 'string') return value.id;
@@ -1208,6 +1308,10 @@ export async function queueOrderNotification(client: PoolClient, orderId: string
       message: reason
         ? `Your order from ${order.restaurant_name} was cancelled. ${reason}${refundNotice}`
         : `Your order from ${order.restaurant_name} was cancelled.${refundNotice} Please try another restaurant.`,
+    },
+    CANCELLATION_DECLINED: {
+      title: 'Cancellation request declined',
+      message: `${order.restaurant_name} could not cancel your order.${reason ? ` ${reason}` : ''} Your order is going ahead.`,
     },
     PROMOTION: { title: 'New promotion for you', message: 'A fresh Mahbub offer is waiting for your next meal.' },
   };
@@ -1417,7 +1521,7 @@ export async function sendVerificationEmail(user: { id: string; email: string })
 // The refresh token lives only in an HttpOnly cookie, so page scripts (including injected
 // ones) can never read it. It is scoped to the auth routes, which are the only endpoints
 // that use it. SameSite=Strict keeps other sites from sending it; the CORS origin check in
-// server.ts rejects requests from untrusted origins as well.
+// app.ts rejects requests from untrusted origins as well.
 export const refreshCookieName = 'mahbub_refresh';
 export const refreshCookieMaxAgeMs = 30 * 24 * 60 * 60 * 1000;
 
@@ -1463,6 +1567,8 @@ export const restaurantProfileColumns = `id, name, description, phone, address, 
 export const geocodeUserLimit = userRateLimit({ scope: 'geocode', windowMs: 60 * 60_000, max: Number(process.env.GEOCODE_RATE_LIMIT_MAX || 30) });
 export const supportTicketUserLimit = userRateLimit({ scope: 'support-ticket', windowMs: 24 * 60 * 60_000, max: Number(process.env.SUPPORT_TICKET_RATE_LIMIT_MAX || 5) });
 export const supportMessageUserLimit = userRateLimit({ scope: 'support-message', windowMs: 60 * 60_000, max: Number(process.env.SUPPORT_MESSAGE_RATE_LIMIT_MAX || 30) });
+// Every cancellation request alerts a kitchen, so asking (and asking again after withdrawing) is capped per customer.
+export const cancellationRequestUserLimit = userRateLimit({ scope: 'cancellation-request', windowMs: 60 * 60_000, max: 10 });
 
-export { Router, z, analyticsRangeSchema, formatAdminAnalyticsCsv, formatOwnerAnalyticsCsv, getAdminAnalytics, getOwnerAnalytics, auth, hashPassword, hashToken, issueTokens, randomToken, verifyPasswordOrPlaceholder, verifyRefreshToken, isRestaurantWithinBusinessHours, couponLimitError, EmailNotVerifiedError, generateWhatsAppCode, hashWhatsAppCode, malaysiaDate, riderDocumentExpiryError, riderDocumentSetError, whatsAppCodeMatches, decodeCursor, pageAfter, pageLimitSchema, userRateLimit, distanceKm, isWithinDeliveryRadius, validCoordinates, pool, tx, geocodeAddress, GeocodeLookupError, reverseGeocode, sendLink, sendNotificationEmail, deleteStoredFiles, isImageDataUrl, isOwnFileUrl, presentFileUrl, resolveImageInput, StagedUploads, assertStripeCheckoutMatchesOrder, constructStripeWebhookEvent, createOrderCheckoutSession, expireCheckoutSession, getStripe, isStripeConfigured, refundCheckoutPayment, stripeCurrency, StripeCheckoutMismatchError, StripeConfigError, StripeSessionNotLinkedError, stripePublishableKey, isWhatsAppConfigured, sendNotificationWhatsApp, toStoredPhone, WhatsAppConfigError, WhatsAppDeliveryError };
+export { Router, z, analyticsRangeSchema, formatAdminAnalyticsCsv, formatOwnerAnalyticsCsv, getAdminAnalytics, getOwnerAnalytics, auth, hashPassword, hashToken, issueTokens, randomToken, verifyPasswordOrPlaceholder, verifyRefreshToken, isRestaurantWithinBusinessHours, customerCancellationError, customerCancellationFor, hasOpenCancellationRequest, couponLimitError, EmailNotVerifiedError, generateWhatsAppCode, hashWhatsAppCode, malaysiaDate, riderDocumentExpiryError, riderDocumentSetError, whatsAppCodeMatches, decodeCursor, pageAfter, pageLimitSchema, userRateLimit, distanceKm, isWithinDeliveryRadius, validCoordinates, pool, tx, geocodeAddress, GeocodeLookupError, reverseGeocode, sendLink, sendNotificationEmail, deleteStoredFiles, isImageDataUrl, isOwnFileUrl, presentFileUrl, resolveImageInput, StagedUploads, assertStripeCheckoutMatchesOrder, constructStripeWebhookEvent, createOrderCheckoutSession, expireCheckoutSession, getStripe, isStripeConfigured, refundCheckoutPayment, stripeCurrency, StripeCheckoutMismatchError, StripeConfigError, StripeSessionNotLinkedError, stripePublishableKey, isWhatsAppConfigured, sendNotificationWhatsApp, toStoredPhone, WhatsAppConfigError, WhatsAppDeliveryError };
 export type { CookieOptions, Request, Response, PoolClient, Coordinates };

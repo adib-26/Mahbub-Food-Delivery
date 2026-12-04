@@ -565,6 +565,8 @@ router.get('/rider/dashboard', auth, async (req, res, next) => {
   }
 });
 
+const pickupClosedRequestNote = 'A rider had already collected your order, so it could not be cancelled.';
+
 router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
   try {
     if (!(await isRider(req.userId!))) return res.status(403).json({ error: 'Rider access is required' });
@@ -599,8 +601,8 @@ router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
       const active = await client.query("SELECT 1 FROM orders WHERE rider_user_id=$1 AND status='PICKED_UP' LIMIT 1 FOR UPDATE", [req.userId]);
       if (active.rowCount) throw new OrderValidationError('Complete your current delivery before accepting another pickup');
       const current = (
-        await client.query<{ id: string; status: string; rider_user_id: string | null; user_id: string; payment_method: string; payment_status: string }>(
-          'SELECT id, status, rider_user_id, user_id, payment_method, payment_status FROM orders WHERE id=$1 FOR UPDATE',
+        await client.query<{ id: string; status: string; rider_user_id: string | null; user_id: string; payment_method: string; payment_status: string; cancellation_request_status: string | null }>(
+          'SELECT id, status, rider_user_id, user_id, payment_method, payment_status, cancellation_request_status FROM orders WHERE id=$1 FOR UPDATE',
           [req.params.id],
         )
       ).rows[0];
@@ -612,15 +614,23 @@ router.post('/rider/orders/:id/pickup', auth, async (req, res, next) => {
       if (current.payment_method === 'STRIPE' && current.payment_status !== 'PAID' && current.payment_status !== 'PARTIALLY_REFUNDED') {
         throw new OrderValidationError('This order is no longer available for pickup');
       }
+      // A cancellation request the restaurant did not answer before handing the order over is closed.
+      const closesRequest = current.cancellation_request_status === 'PENDING';
       const updated = (
         await client.query(
-          `UPDATE orders SET rider_user_id=$2, status='PICKED_UP', updated_at=now() WHERE id=$1
+          `UPDATE orders SET rider_user_id=$2, status='PICKED_UP',
+                  cancellation_request_status=CASE WHEN $3 THEN 'DECLINED' ELSE cancellation_request_status END,
+                  cancellation_responded_at=CASE WHEN $3 THEN now() ELSE cancellation_responded_at END,
+                  cancellation_response_note=CASE WHEN $3 THEN $4 ELSE cancellation_response_note END,
+                  updated_at=now()
+           WHERE id=$1
            RETURNING id, status, updated_at AS "updatedAt"`,
-          [current.id, req.userId],
+          [current.id, req.userId, closesRequest, pickupClosedRequestNote],
         )
       ).rows[0];
       await client.query("UPDATE rider_profiles SET availability_status='ON_DELIVERY', updated_at=now() WHERE user_id=$1", [req.userId]);
       await addOrderStatusEvent(client, current.id, 'PICKED_UP', req.userId!);
+      if (closesRequest) await addOrderStatusEvent(client, current.id, 'PICKED_UP', undefined, pickupClosedRequestNote, 'CANCELLATION_DECLINED');
       const notificationId = await queueOrderNotification(client, current.id, 'RIDER_ASSIGNED', req.userId);
       return { ...updated, notificationId };
     });
